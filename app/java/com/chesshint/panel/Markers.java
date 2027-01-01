@@ -124,15 +124,15 @@ public class Markers {
                 boolean isPrimary = (vIdx == to);
 
                 if (isCap) {
-                    float cRad = s * 0.37f * ent;
+                    float cRad = s * 0.34f * ent;
                     stroke.setStyle(Paint.Style.STROKE);
-                    stroke.setStrokeWidth(Math.max(dp * 2.8f, s * 0.068f) * scale);
-                    stroke.setColor(withAlpha(colTo, (int) ((isPrimary ? 0xD8 : 0x96) * ent)));
+                    stroke.setStrokeWidth(Math.max(dp * 2.0f, s * 0.048f) * scale);
+                    stroke.setColor(withAlpha(colTo, (int) ((isPrimary ? 0xD8 : 0x90) * ent)));
                     c.drawCircle(vx, vy, cRad, stroke);
                 } else if (!isPrimary || style == STYLE_RINGS) {
-                    float dRad = s * (isPrimary ? 0.17f : 0.135f) * scale * ent;
+                    float dRad = s * (isPrimary ? 0.13f : 0.105f) * scale * ent;
                     fill.setStyle(Paint.Style.FILL);
-                    fill.setColor(withAlpha(colTo, (int) ((isPrimary ? 0xD0 : 0x8C) * ent)));
+                    fill.setColor(withAlpha(colTo, (int) ((isPrimary ? 0xD0 : 0x86) * ent)));
                     c.drawCircle(vx, vy, dRad, fill);
                 }
             }
@@ -150,7 +150,7 @@ public class Markers {
             fill.setColor(withAlpha(colFrom, (int) (0x48 * ent)));
             c.drawRoundRect(rf, s * 0.12f, s * 0.12f, fill);
             stroke.setStyle(Paint.Style.STROKE);
-            stroke.setStrokeWidth(Math.max(dp * 3.2f, s * 0.065f) * scale);
+            stroke.setStrokeWidth(Math.max(dp * 2.4f, s * 0.052f) * scale);
             stroke.setColor(withAlpha(colFrom, (int) (0xE0 * ent)));
             c.drawRoundRect(rf, s * 0.12f, s * 0.12f, stroke);
 
@@ -158,47 +158,47 @@ public class Markers {
             fill.setColor(withAlpha(colTo, (int) (0x58 * ent)));
             c.drawRoundRect(rt, s * 0.12f, s * 0.12f, fill);
             stroke.setStyle(Paint.Style.STROKE);
-            stroke.setStrokeWidth(Math.max(dp * 3.8f, s * 0.075f) * scale * pl);
+            stroke.setStrokeWidth(Math.max(dp * 2.8f, s * 0.060f) * scale * pl);
             stroke.setColor(withAlpha(colTo, (int) (0xEE * ent)));
             c.drawRoundRect(rt, s * 0.12f, s * 0.12f, stroke);
         }
 
         // -------------------------------------------------- 3) Centered circular rings
         if (style == STYLE_RINGS || style == STYLE_BOTH || pieceSelected) {
-            float ringRad = s * 0.375f * ent;
-            float ringStroke = Math.max(dp * 3.4f, s * 0.075f) * scale * pl;
+            float ringRad = s * 0.345f * ent;
+            float ringStroke = Math.max(dp * 2.2f, s * 0.050f) * scale * pl;
 
             // Source square ring (centered strictly at fx, fy)
             fill.setStyle(Paint.Style.FILL);
-            fill.setColor(withAlpha(colFrom, (int) (0x26 * ent)));
+            fill.setColor(withAlpha(colFrom, (int) (0x1E * ent)));
             c.drawCircle(fx, fy, ringRad, fill);
 
             stroke.setStyle(Paint.Style.STROKE);
             stroke.setStrokeWidth(ringStroke);
-            stroke.setColor(withAlpha(colFrom, (int) (0xDC * ent)));
+            stroke.setColor(withAlpha(colFrom, (int) (0xD8 * ent)));
             c.drawCircle(fx, fy, ringRad, stroke);
 
             if (style == STYLE_RINGS || style == STYLE_BOTH) {
                 // Destination square ring (centered strictly at tx, ty)
                 fill.setStyle(Paint.Style.FILL);
-                fill.setColor(withAlpha(colTo, (int) (0x2E * ent)));
+                fill.setColor(withAlpha(colTo, (int) (0x26 * ent)));
                 c.drawCircle(tx, ty, ringRad, fill);
 
                 stroke.setStyle(Paint.Style.STROKE);
                 stroke.setStrokeWidth(ringStroke);
-                stroke.setColor(withAlpha(colTo, (int) (0xEC * ent)));
+                stroke.setColor(withAlpha(colTo, (int) (0xEA * ent)));
                 c.drawCircle(tx, ty, ringRad, stroke);
             }
         }
 
-        // -------------------------------------------------- 4) Arrow (exact square center -> exact square center)
+        // -------------------------------------------------- 4) Compact sleek arrow (exact square center -> exact square center)
         if (style == STYLE_ARROW || style == STYLE_BOTH) {
             int df = Math.abs(px - qx), dr = Math.abs(py - qy);
             boolean knight = (df == 1 && dr == 2) || (df == 2 && dr == 1);
 
-            float hw = Math.max(dp * 4.2f, s * 0.130f * scale);
-            float hhw = Math.max(hw * 2.10f, s * 0.315f * scale);
-            float hl = Math.max(hhw * 1.15f, s * 0.410f * scale);
+            float hw = Math.max(dp * 2.2f, s * 0.068f * scale);
+            float hhw = Math.max(hw * 2.25f, s * 0.185f * scale);
+            float hl = Math.max(hhw * 1.25f, s * 0.255f * scale);
             Path arrow = new Path();
 
             if (knight) {
@@ -213,12 +213,13 @@ public class Markers {
                 float l2 = (float) Math.hypot(d2x, d2y) * ent;
                 if (l1 > 1f && l2 > 1f) {
                     float u1x = d1x / l1, u1y = d1y / l1;
-                    float u2x = d2x / (float) Math.hypot(d2x, d2y);
-                    float u2y = d2y / (float) Math.hypot(d2x, d2y);
+                    float fullL2 = (float) Math.hypot(d2x, d2y);
+                    float u2x = d2x / fullL2;
+                    float u2y = d2y / fullL2;
                     // Tip is at the EXACT center (tx, ty) of the destination square
                     float tipX = kx + u2x * l2;
                     float tipY = ky + u2y * l2;
-                    float headLen = Math.min(hl, l2 * 0.65f);
+                    float headLen = Math.min(hl, l2 * 0.62f);
                     float neckX = tipX - u2x * headLen;
                     float neckY = tipY - u2y * headLen;
 
@@ -243,7 +244,7 @@ public class Markers {
                     // Tip is at the EXACT center (tx, ty) of the destination square
                     float tipX = fx + ux * len;
                     float tipY = fy + uy * len;
-                    float headLen = Math.min(hl, len * 0.55f);
+                    float headLen = Math.min(hl, len * 0.50f);
                     float neckX = tipX - ux * headLen;
                     float neckY = tipY - uy * headLen;
 
@@ -259,7 +260,7 @@ public class Markers {
             }
 
             if (!arrow.isEmpty()) {
-                int alphaFill = (int) (0xCC * ent);
+                int alphaFill = (int) (0xE0 * ent);
                 fill.setStyle(Paint.Style.FILL);
                 fill.setColor(withAlpha(colTo, alphaFill));
                 c.drawPath(arrow, fill);
@@ -269,8 +270,8 @@ public class Markers {
                 stroke.setStyle(Paint.Style.STROKE);
                 stroke.setStrokeJoin(Paint.Join.ROUND);
                 stroke.setStrokeCap(Paint.Cap.ROUND);
-                stroke.setStrokeWidth(Math.max(1.5f, dp * 1.1f));
-                stroke.setColor(withAlpha(0xFF1A3306, (int) (0x55 * ent)));
+                stroke.setStrokeWidth(Math.max(1f, dp * 0.85f));
+                stroke.setColor(withAlpha(0xFF1A3306, (int) (0x60 * ent)));
                 c.drawPath(arrow, stroke);
             }
         }

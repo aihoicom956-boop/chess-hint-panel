@@ -848,7 +848,9 @@ public class Vision {
                 mag[i] = (Math.abs(lumB[i + 1] - lumB[i - 1]) + Math.abs(lumB[i + bw] - lumB[i - bw])) * 0.5f;
             }
 
-        float[] dmaxArr = new float[64];   // strongest colour difference inside the square
+        float[] dmaxArr = new float[64];   // strongest effective colour difference inside the square
+        float[] maxChArr = new float[64];  // strongest single-channel difference inside the square
+        float[] erodeArr = new float[64];  // eroded solid interior fraction
         float[] f1 = new float[64];        // mean gradient
         float[] f2 = new float[64];        // colour structure
         float[] f3 = new float[64];        // ink fraction (pixels unlike the square's own corners)
@@ -874,6 +876,8 @@ public class Vision {
                 float[] bgCorner = new float[3];
                 sampleSquareBg(px, w, h, rect.left + x0, rect.top + y0, rect.left + x1, rect.top + y1, bgCorner);
                 int corR = Math.round(bgCorner[0]), corG = Math.round(bgCorner[1]), corB = Math.round(bgCorner[2]);
+                float corLum = (0.299f * corR + 0.587f * corG + 0.114f * corB) / 255f;
+                boolean bgYellowGreen = (corG > 140 && corG >= corR - 25 && corG > corB + 35);
                 cornerRgb[idx] = (corR << 16) | (corG << 8) | corB;
 
                 // --- piece body region: x in [22%..78%] excludes corner labels (8..1 / a..h);
@@ -892,7 +896,7 @@ public class Vision {
                 // Central [20%..80%] vertical window for occupancy scoring (matches empty/dot immunity)
                 int cy0 = y0 + Math.round(hS * 0.20f), cy1 = y1 - Math.round(hS * 0.20f);
                 int tot = 0, ink = 0;
-                float dmax = 0;
+                float dmax = 0, maxChSq = 0;
                 long sr = 0, sg = 0, sb = 0;
                 double suml = 0, suml2 = 0;
                 int mid = 0;
@@ -901,23 +905,33 @@ public class Vision {
                     for (int x = sx0; x < sx1; x++) {
                         int c = px[(rect.top + y) * w + rect.left + x];
                         int rr = (c >> 16) & 255, gg = (c >> 8) & 255, bb = c & 255;
-                        float d = (Math.abs(rr - corR) + Math.abs(gg - corG) + Math.abs(bb - corB)) / 765f;
+                        int dr = Math.abs(rr - corR), dg = Math.abs(gg - corG), db = Math.abs(bb - corB);
+                        float d = (dr + dg + db) / 765f;
+                        float maxCh = Math.max(dr, Math.max(dg, db)) / 255f;
+                        float dEff = Math.max(d, maxCh * 0.58f);
                         float l = (0.299f * rr + 0.587f * gg + 0.114f * bb) / 255f;
+                        float dl = Math.abs(l - corLum);
                         float g = (x > 0 && x < bw - 1 && y > 0 && y < bh - 1) ? mag[y * bw + x] : 0f;
                         int bi = (y - sy0) * bwI + (x - sx0);
-                        boolean neonOverlay = (gg > 175 && gg > rr + 45 && gg > bb + 45);
+                        // Only suppress lingering bright neon-green overlay arrow pixels on non-yellow/green squares.
+                        // Never discard piece pixels or anti-aliased edges on yellow/green highlighted squares!
+                        boolean neonOverlay = !bgYellowGreen
+                                && gg > 180 && rr < 150 && bb < 85
+                                && (gg - rr) > 55 && (gg - bb) > 85
+                                && l > 0.50f;
                         if (bi < lumI.length) {
                             lumI[bi] = l;
-                            if (!neonOverlay && (d > 0.055f || (d > 0.036f && g > 0.045f))) {
+                            if (!neonOverlay && (dEff > 0.055f || dl > 0.085f || (dEff > 0.036f && g > 0.045f))) {
                                 rawMask[bi] = true;
                                 if (inCoreY) ink++;
                             }
-                            if (!neonOverlay && (d > 0.075f || (d > 0.052f && g > 0.065f))) {
+                            if (!neonOverlay && (dEff > 0.075f || dl > 0.105f || (dEff > 0.052f && g > 0.065f))) {
                                 silMask[bi] = true;
                             }
                         }
                         if (inCoreY) {
-                            if (d > dmax) dmax = d;
+                            if (dEff > dmax) dmax = dEff;
+                            if (maxCh > maxChSq) maxChSq = maxCh;
                             tot++;
                             sr += rr; sg += gg; sb += bb; suml += l; suml2 += l * l; mid++;
                         }
@@ -1051,8 +1065,10 @@ public class Vision {
                 float inkF = Math.max(rawInkF, filledF * 0.85f);
                 float erodeF = tot > 0 ? ero / (float) tot : 0f;
                 inkFrac[idx] = inkF;
+                erodeArr[idx] = erodeF;
                 f3[idx] = 0.5f * inkF + 0.5f * Math.min(1f, erodeF * 2.5f);
                 dmaxArr[idx] = dmax;
+                maxChArr[idx] = maxChSq;
 
                 float bodyLum = meanL;
                 if (ero >= 3) bodyLum = (float) (bodyAcc / ero);
@@ -1092,11 +1108,11 @@ public class Vision {
         float gapThr = emptyFloor + Math.max(0.12f, (peakScore - emptyFloor) * 0.22f);
         float thr = Math.min(otsu(score), gapThr);
         int occ = 0;
-        for (int i = 0; i < 64; i++) if (score[i] > thr && dmaxArr[i] > 0.20f) occ++;
+        for (int i = 0; i < 64; i++) if (score[i] > thr && dmaxArr[i] > 0.18f) occ++;
         if (occ > 32) {                       // a chess board never has more than 32 pieces
             thr = (sortedScores[31] + sortedScores[32]) * 0.5f;
             occ = 0;
-            for (int i = 0; i < 64; i++) if (score[i] > thr && dmaxArr[i] > 0.20f) occ++;
+            for (int i = 0; i < 64; i++) if (score[i] > thr && dmaxArr[i] > 0.18f) occ++;
         }
 
         // ---------------- empty-square colours of both parities (for white/black decision)
@@ -1127,7 +1143,7 @@ public class Vision {
         if (occ >= 4) {
             float minPL = 1f, maxPL = 0f;
             for (int i = 0; i < 64; i++) {
-                if (score[i] > thr && dmaxArr[i] > 0.20f) {
+                if (score[i] > thr && dmaxArr[i] > 0.18f) {
                     if (inkLum[i] < minPL) minPL = inkLum[i];
                     if (inkLum[i] > maxPL) maxPL = inkLum[i];
                 }
@@ -1146,8 +1162,23 @@ public class Vision {
             return res;
         }
 
+        occ = 0;
         for (int i = 0; i < 64; i++) {
-            boolean occupied = score[i] > thr && dmaxArr[i] > 0.20f && inkFrac[i] > 0.08f && pieceHeightArr[i] > 0.36f;
+            int cor = cornerRgb[i];
+            int crr = (cor >> 16) & 255, cgg = (cor >> 8) & 255, cbb = cor & 255;
+            float hlDist = colDist(cor, bgRgb[parity[i]]);
+            boolean isYellowGreenTint = (cgg > 135 && cgg >= crr - 25 && (cgg - cbb) > 40);
+            boolean hlSq = hlDist > 0.060f || (hlDist > 0.042f && isYellowGreenTint);
+
+            boolean occupied = score[i] > thr && dmaxArr[i] > 0.18f && inkFrac[i] > 0.08f && pieceHeightArr[i] > 0.36f;
+            if (!occupied && hlSq && pieceHeightArr[i] > 0.36f && inkFrac[i] > 0.08f
+                    && (dmaxArr[i] > 0.18f || maxChArr[i] > 0.25f)
+                    && (f2[i] > 0.038f || Math.abs(inkLum[i] - lumOf(cor)) > 0.10f)
+                    && erodeArr[i] > 0.012f) {
+                // Dedicated recovery for pieces sitting on bright yellow/green highlighted squares
+                occupied = true;
+            }
+            if (occupied) occ++;
             res.colorPat[i] = occupied ? (inkLum[i] > lmid ? 1 : 2) : 0;
             res.conf[i] = Math.abs(score[i] - thr) / Math.max(1e-4f, Math.max(thr, 0.25f));
             res.centerRgb[i] = centreRgb[i];
@@ -1158,9 +1189,8 @@ public class Vision {
             res.bands[i] = bands[i];
             res.score[i] = score[i];
             res.dmax[i] = dmaxArr[i];
-            float hlDist = colDist(cornerRgb[i], bgRgb[parity[i]]);
             res.highlightScore[i] = hlDist;
-            res.highlighted[i] = hlDist > 0.075f;
+            res.highlighted[i] = hlSq;
         }
         res.threshold = thr;
         res.lmid = lmid;

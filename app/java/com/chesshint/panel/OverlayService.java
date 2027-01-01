@@ -1343,7 +1343,7 @@ public class OverlayService extends Service implements
             res = preRead;
             cleanSig = preCleanSig;
         } else {
-            try { Thread.sleep(105); } catch (InterruptedException ignored) { }
+            try { Thread.sleep(35); } catch (InterruptedException ignored) { }
 
             Bitmap bmp = null;
             try {
@@ -2041,14 +2041,7 @@ public class OverlayService extends Service implements
                 }
 
                 if (hintVisible) {
-                    boolean settled = prevPollSig != null && sigDiffCount(prevPollSig, curSig, 6) == 0;
                     prevPollSig = curSig;
-                    if (!settled) {
-                        bmp.recycle();
-                        bmp = null;
-                        postSafe(() -> busy = false);
-                        return;
-                    }
                     boolean changed = hasBoardOrSelectionChanged(hintCleanSig, hintSquareSig, curSig, hintMask);
                     if (!changed) {
                         if (hintSquareSig == null) {
@@ -2059,7 +2052,7 @@ public class OverlayService extends Service implements
                         postSafe(() -> busy = false);
                         return;
                     }
-                    // A piece moved or a new square was selected! Clear the stale hint and grab a clean frame
+                    // A piece moved or a new square was selected! Immediately clear the stale hint and grab a clean frame
                     bmp.recycle();
                     bmp = null;
                     hintSquareSig = null;
@@ -2071,7 +2064,7 @@ public class OverlayService extends Service implements
                             overlay.setCaptureClean(true);
                         }
                     });
-                    try { Thread.sleep(60); } catch (InterruptedException ignored) { }
+                    try { Thread.sleep(35); } catch (InterruptedException ignored) { }
                     long cleanTimeout = Math.max(1500L, g.minIntervalMs() + 700L);
                     bmp = g.grabFresh(cleanTimeout, null);
                     postSafe(() -> {

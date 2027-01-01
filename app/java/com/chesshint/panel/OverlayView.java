@@ -182,19 +182,15 @@ public class OverlayView extends View {
 
         if (hasHint() && board != null) {
             long age = now - hintAt;
+            // Instant display: zero entrance grow-in lag so the full arrow appears on the very first frame.
             float entrance = 1f;
-            if (age < 170) {
-                float t = Math.max(0f, age / 170f);
-                entrance = 1f - (1f - t) * (1f - t);
-                postInvalidateOnAnimation();
-            }
             boolean pulsing = age < 6000;
             if (pulsing) {
                 double ph = age / 1000.0 * 2.6;
-                pulseVal = 0.86f + 0.14f * (float) (0.5 + 0.5 * Math.sin(ph));
+                pulseVal = 0.90f + 0.10f * (float) (0.5 + 0.5 * Math.sin(ph));
                 postInvalidateOnAnimation();
             } else {
-                pulseVal = 0.92f;
+                pulseVal = 0.95f;
             }
             Markers.drawHint(c, board, fromIdx, toIdx, validTargets, captureFlags, pieceSelected,
                     style, palette, dp, scale, pulseVal, entrance,
