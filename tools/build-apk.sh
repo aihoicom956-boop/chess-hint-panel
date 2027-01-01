@@ -4,8 +4,8 @@
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
-BT="${ANDROID_BUILD_TOOLS:-$SDK/build-tools/34.0.0}"
-AJAR="${ANDROID_JAR:-$SDK/platforms/android-34/android.jar}"
+BT="${ANDROID_BUILD_TOOLS:-$SDK/build-tools/35.0.0}"
+AJAR="${ANDROID_JAR:-$SDK/platforms/android-35/android.jar}"
 JDK_HOME="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
 OUT="$ROOT/build/out"
 APP="$ROOT/app"
@@ -19,7 +19,7 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 echo "== resources =="
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$AJAR" --manifest "$APP/AndroidManifest.xml" \
-  --java "$OUT/gen" --min-sdk-version 30 --target-sdk-version 30 \
+  --java "$OUT/gen" --min-sdk-version 30 --target-sdk-version 35 \
   --version-code "$VER_CODE" --version-name "$VER_NAME" --auto-add-overlay "$OUT/res.zip"
 
 echo "== java =="

@@ -70,7 +70,8 @@ public class CrashGuard {
                     + "  " + where + "\n" + message + "\ndevice: " + Build.MANUFACTURER + " " + Build.MODEL
                     + "  android " + Build.VERSION.RELEASE + " (api " + Build.VERSION.SDK_INT + ")\n"
                     + "--------------------------------------------\n";
-            File f = logFile != null ? logFile : new File(ctx.getFilesDir(), "panel-log.txt");
+            File f = logFile != null ? logFile : (ctx != null ? new File(ctx.getFilesDir(), "panel-log.txt") : null);
+            if (f == null) return;
             if (f.length() > 32000) f.delete();
             java.io.FileOutputStream out = new java.io.FileOutputStream(f, true);
             out.write(line.getBytes("UTF-8"));
@@ -91,7 +92,8 @@ public class CrashGuard {
                     .append("  android ").append(Build.VERSION.RELEASE).append(" (api ").append(String.valueOf(Build.VERSION.SDK_INT)).append(")\n");
             sw.append("--------------------------------------------\n");
             String entry = sw.toString();
-            File f = logFile != null ? logFile : new File(ctx.getFilesDir(), "panel-log.txt");
+            File f = logFile != null ? logFile : (ctx != null ? new File(ctx.getFilesDir(), "panel-log.txt") : null);
+            if (f == null) return;
             if (f.length() > 32000) f.delete();
             java.io.FileOutputStream out = new java.io.FileOutputStream(f, true);
             out.write(entry.getBytes("UTF-8"));

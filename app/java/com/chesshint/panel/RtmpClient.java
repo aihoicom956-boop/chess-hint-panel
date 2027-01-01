@@ -8,25 +8,52 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
- * Self-contained pure-Java RTMP/RTMPS (TLS) publisher implementing the Adobe RTMP v3 handshake,
- * chunk framing, AMF0 commands, FLV metadata, H.264 (AVC) and AAC-LC streaming.
+ * Self-contained pure-Java RTMP/RTMPS (TLS) publisher implementing Adobe RTMP v3 handshake,
+ * chunk framing, AMF0 commands, FLV metadata, H.264 (AVC), and AAC-LC streaming.
  *
- * Compatible with TikTok Live (rtmps:// and rtmp://), YouTube Live, Twitch, and nginx-rtmp / MediaMTX
- * without requiring external libraries or Gradle dependencies.
+ * Hardened for Android 15 (SDK 35):
+ *  - Dedicated background reader thread (avoids Conscrypt SSLSocket.available() stalls/freezes).
+ *  - Proper Ping/Pong and Window Acknowledgement responses so live servers never drop idle streams.
+ *  - Strict URL/port/control-char validation and stream-key redaction in every error path.
+ *  - Non-blocking close() safe to call from the main UI thread (never triggers NetworkOnMainThreadException
+ *    or ANRs); graceful FCUnpublish/deleteStream runs only on the background streaming thread.
+ *  - Distinguishes permanent errors (bad URL, invalid key, DNS failure, TLS error) from transient
+ *    drops so CleanStreamEncoder can auto-reconnect cleanly.
  */
 public class RtmpClient {
 
+    public static final class RtmpException extends IOException {
+        public final boolean permanent;
+
+        public RtmpException(String message, boolean permanent) {
+            super(message);
+            this.permanent = permanent;
+        }
+
+        public RtmpException(String message, boolean permanent, Throwable cause) {
+            super(message, cause);
+            this.permanent = permanent;
+        }
+    }
+
     private static final int OUT_CHUNK_SIZE = 4096;
+    private static final int MAX_IN_MSG_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_IN_CHUNK_STATES = 64;
+
     private static final int CSID_PROTOCOL = 2;
     private static final int CSID_COMMAND = 3;
     private static final int CSID_AUDIO = 4;
@@ -46,14 +73,20 @@ public class RtmpClient {
 
     private final Object sendLock = new Object();
     private final Map<Integer, ChunkState> inChunks = new HashMap<>();
+    private final AtomicLong totalBytesRead = new AtomicLong(0);
 
-    private Socket socket;
-    private DataInputStream in;
-    private BufferedOutputStream out;
+    private volatile Socket socket;
+    private volatile DataInputStream in;
+    private volatile BufferedOutputStream out;
+    private volatile Thread readerThread;
+
     private int inChunkSize = 128;
+    private volatile int windowAckSize = 2_500_000;
+    private long lastAckSent = 0;
     private int streamId = 1;
     private volatile boolean connected;
     private volatile boolean closed;
+    private volatile RtmpException asyncFailure;
 
     private String host;
     private int port;
@@ -72,7 +105,7 @@ public class RtmpClient {
         return s + "/" + k;
     }
 
-    /** Basic validation for RTMP/RTMPS URL + stream key input. */
+    /** Strict validation for RTMP/RTMPS URL + stream key input. Returns empty string if valid. */
     public static String validateConfig(String serverUrl, String streamKey) {
         String s = serverUrl == null ? "" : serverUrl.trim();
         String k = streamKey == null ? "" : streamKey.trim();
@@ -81,6 +114,8 @@ public class RtmpClient {
             return "RTMP URL must start with rtmp:// or rtmps://";
         }
         if (k.isEmpty()) return "Enter your TikTok Live Stream Key";
+        if (hasInvalidChars(s)) return "RTMP URL contains spaces or invalid characters";
+        if (hasInvalidChars(k)) return "Stream Key contains spaces or invalid characters";
         try {
             parseTarget(s, k);
         } catch (IllegalArgumentException e) {
@@ -89,9 +124,20 @@ public class RtmpClient {
         return "";
     }
 
+    private static boolean hasInvalidChars(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x20 || c == 0x7F) return true;
+        }
+        return false;
+    }
+
     private static Target parseTarget(String serverUrl, String streamKey) {
-        String s = serverUrl.trim();
-        String k = streamKey.trim();
+        String s = serverUrl == null ? "" : serverUrl.trim();
+        String k = streamKey == null ? "" : streamKey.trim();
+        if (hasInvalidChars(s)) throw new IllegalArgumentException("RTMP URL contains invalid characters");
+        if (hasInvalidChars(k)) throw new IllegalArgumentException("Stream key contains invalid characters");
+
         boolean isTls;
         String rest;
         if (s.startsWith("rtmps://")) {
@@ -118,31 +164,61 @@ public class RtmpClient {
         if (k.isEmpty()) {
             throw new IllegalArgumentException("Stream key is empty");
         }
+
         String h;
         int p = isTls ? 443 : 1935;
-        int colon = hostPort.lastIndexOf(':');
-        if (colon > 0 && colon < hostPort.length() - 1) {
-            h = hostPort.substring(0, colon);
-            try {
-                p = Integer.parseInt(hostPort.substring(colon + 1));
-            } catch (NumberFormatException e) {
-                throw new IllegalArgumentException("Invalid port in RTMP URL");
+        if (hostPort.startsWith("[")) {
+            int close = hostPort.indexOf(']');
+            if (close <= 1) throw new IllegalArgumentException("Invalid IPv6 host in RTMP URL");
+            h = hostPort.substring(1, close);
+            if (close + 1 < hostPort.length()) {
+                if (hostPort.charAt(close + 1) != ':' || close + 2 >= hostPort.length()) {
+                    throw new IllegalArgumentException("Invalid port in RTMP URL");
+                }
+                p = parsePort(hostPort.substring(close + 2));
             }
         } else {
-            h = hostPort;
+            int colon = hostPort.lastIndexOf(':');
+            if (colon > 0 && colon < hostPort.length() - 1) {
+                h = hostPort.substring(0, colon);
+                p = parsePort(hostPort.substring(colon + 1));
+            } else if (colon == hostPort.length() - 1) {
+                throw new IllegalArgumentException("Invalid port in RTMP URL");
+            } else {
+                h = hostPort;
+            }
         }
         if (h.isEmpty()) throw new IllegalArgumentException("Missing host in RTMP URL");
         String tc = (isTls ? "rtmps://" : "rtmp://") + hostPort + "/" + appPath;
         return new Target(h, p, isTls, appPath, tc, k);
     }
 
-    public boolean isConnected() {
-        return connected && !closed;
+    private static int parsePort(String raw) {
+        try {
+            int p = Integer.parseInt(raw);
+            if (p < 1 || p > 65535) throw new IllegalArgumentException("Port must be between 1 and 65535");
+            return p;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid port in RTMP URL");
+        }
     }
 
-    /** Connects, completes RTMP handshake, creates stream, and starts live publishing. */
+    public boolean isConnected() {
+        return connected && !closed && asyncFailure == null;
+    }
+
+    public RtmpException asyncFailure() {
+        return asyncFailure;
+    }
+
+    /** Connects, completes RTMP handshake, creates stream, starts live publishing, and starts control reader. */
     public void connectAndPublish(String serverUrl, String streamKey, int timeoutMs) throws IOException {
-        Target t = parseTarget(serverUrl, streamKey);
+        Target t;
+        try {
+            t = parseTarget(serverUrl, streamKey);
+        } catch (IllegalArgumentException e) {
+            throw new RtmpException(e.getMessage(), true, e);
+        }
         this.host = t.host;
         this.port = t.port;
         this.tls = t.tls;
@@ -150,26 +226,52 @@ public class RtmpClient {
         this.tcUrl = t.tcUrl;
         this.streamName = t.streamName;
         this.closed = false;
+        this.connected = false;
+        this.asyncFailure = null;
+        this.inChunkSize = 128;
+        this.lastAckSent = 0;
+        this.totalBytesRead.set(0);
+        this.inChunks.clear();
 
-        openSocket(timeoutMs);
-        doHandshake();
-        sendSetChunkSize(OUT_CHUNK_SIZE);
+        try {
+            openSocket(timeoutMs);
+            doHandshake();
+            sendSetChunkSize(OUT_CHUNK_SIZE);
 
-        sendConnect();
-        waitForCommandResult(1, "connect");
+            sendConnect();
+            waitForCommandResult(1, "connect");
 
-        // Some servers (e.g. TikTok/Twitch/YouTube) expect releaseStream & FCPublish before createStream
-        sendReleaseStream();
-        sendFcPublish();
+            // Some servers (TikTok/Twitch/YouTube) expect releaseStream & FCPublish before createStream
+            sendReleaseStream();
+            sendFcPublish();
 
-        sendCreateStream();
-        double sid = waitForCommandResult(4, "createStream");
-        this.streamId = sid > 0 ? (int) Math.round(sid) : 1;
+            sendCreateStream();
+            double sid = waitForCommandResult(4, "createStream");
+            this.streamId = sid > 0 ? (int) Math.round(sid) : 1;
 
-        sendPublish();
-        waitForPublishStart();
+            sendPublish();
+            waitForPublishStart();
 
-        connected = true;
+            // Clear read timeout for the long-running background reader thread
+            Socket s = socket;
+            if (s != null) {
+                try { s.setSoTimeout(0); } catch (Throwable ignored) { }
+            }
+            connected = true;
+            startReaderThread();
+        } catch (RtmpException re) {
+            closeImmediate();
+            throw re;
+        } catch (UnknownHostException uhe) {
+            closeImmediate();
+            throw new RtmpException("Cannot resolve server host: " + host, true, uhe);
+        } catch (SSLException ssle) {
+            closeImmediate();
+            throw new RtmpException("TLS/SSL error connecting to RTMPS server", true, ssle);
+        } catch (IOException ioe) {
+            closeImmediate();
+            throw new RtmpException(redact(ioe.getMessage() == null ? ioe.getClass().getSimpleName() : ioe.getMessage()), false, ioe);
+        }
     }
 
     private void openSocket(int timeoutMs) throws IOException {
@@ -191,24 +293,73 @@ public class RtmpClient {
         out = new BufferedOutputStream(socket.getOutputStream(), 32 * 1024);
     }
 
+    private void startReaderThread() {
+        Thread rt = new Thread(() -> {
+            try {
+                while (!closed && connected) {
+                    RtmpMessage msg = readMessage();
+                    if (msg == null) break;
+                    if (handleProtocolControl(msg)) continue;
+                    if (msg.typeId == MSG_CMD_AMF0) {
+                        AmfCommand cmd = parseAmfCommand(msg.payload);
+                        if ("onStatus".equals(cmd.name)) {
+                            if ("error".equalsIgnoreCase(cmd.level)
+                                    || cmd.code.contains("Unpublish")
+                                    || cmd.code.contains("Failed")
+                                    || cmd.code.contains("BadName")
+                                    || cmd.code.contains("Denied")) {
+                                boolean perm = cmd.code.contains("BadName") || cmd.code.contains("Denied");
+                                asyncFailure = new RtmpException(
+                                        "Stream stopped by server (" + cmd.code + ")"
+                                                + (cmd.description.isEmpty() ? "" : ": " + redact(cmd.description)),
+                                        perm);
+                                break;
+                            }
+                        } else if ("_error".equals(cmd.name)) {
+                            asyncFailure = new RtmpException(
+                                    "RTMP server error"
+                                            + (cmd.description.isEmpty() ? "" : ": " + redact(cmd.description)),
+                                    false);
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                if (!closed) {
+                    String m = redact(t.getMessage());
+                    asyncFailure = new RtmpException(m.isEmpty() ? "Connection lost" : m, false, t);
+                }
+            }
+        }, "rtmp-reader");
+        rt.setDaemon(true);
+        readerThread = rt;
+        rt.start();
+    }
+
+    /** Throws immediately if the background reader detected a server error or disconnect. */
+    public void checkAlive() throws RtmpException {
+        RtmpException f = asyncFailure;
+        if (f != null) throw f;
+        if (closed || !connected) throw new RtmpException("RTMP connection closed", false);
+    }
+
     private void doHandshake() throws IOException {
         byte[] c1 = new byte[1536];
         new Random().nextBytes(c1);
-        // timestamp = 0, zero = 0
         for (int i = 0; i < 8; i++) c1[i] = 0;
         synchronized (sendLock) {
             out.write(0x03); // C0: RTMP v3
             out.write(c1);   // C1
             out.flush();
         }
-        int s0 = in.readUnsignedByte();
+        int s0 = readByte();
         if (s0 != 0x03) {
-            throw new IOException("Unsupported RTMP version from server: " + s0);
+            throw new RtmpException("Unsupported RTMP version from server: " + s0, true);
         }
         byte[] s1 = new byte[1536];
         byte[] s2 = new byte[1536];
-        in.readFully(s1);
-        in.readFully(s2);
+        readFully(s1);
+        readFully(s2);
         synchronized (sendLock) {
             out.write(s1); // C2 = echo S1
             out.flush();
@@ -223,6 +374,16 @@ public class RtmpClient {
                 (byte) (size & 0xFF)
         };
         sendMessage(CSID_PROTOCOL, 0, MSG_SET_CHUNK_SIZE, 0, payload);
+    }
+
+    private void sendAck(int sequenceBytes) throws IOException {
+        byte[] payload = new byte[]{
+                (byte) ((sequenceBytes >> 24) & 0xFF),
+                (byte) ((sequenceBytes >> 16) & 0xFF),
+                (byte) ((sequenceBytes >> 8) & 0xFF),
+                (byte) (sequenceBytes & 0xFF)
+        };
+        sendMessage(CSID_PROTOCOL, 0, MSG_ACK, 0, payload);
     }
 
     private void sendConnect() throws IOException {
@@ -305,6 +466,7 @@ public class RtmpClient {
 
     /** Sends AVC Decoder Configuration Record (SPS + PPS) required before video frames. */
     public void sendAvcSequenceHeader(byte[] sps, byte[] pps, int timestampMs) throws IOException {
+        if (sps == null || pps == null || sps.length == 0 || pps.length == 0) return;
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         buf.write(0x17); // keyframe (1) + AVC (7)
         buf.write(0x00); // AVC sequence header
@@ -331,6 +493,7 @@ public class RtmpClient {
 
     /** Sends length-prefixed AVCC H.264 NALU data as an FLV video tag. */
     public void sendAvcNalu(byte[] nalu, boolean keyFrame, int timestampMs) throws IOException {
+        if (nalu == null || nalu.length == 0) return;
         byte[] packet = new byte[5 + 4 + nalu.length];
         packet[0] = (byte) (keyFrame ? 0x17 : 0x27);
         packet[1] = 0x01; // AVC NALU
@@ -347,6 +510,7 @@ public class RtmpClient {
 
     /** Sends AAC AudioSpecificConfig (2 bytes) before raw AAC audio frames. */
     public void sendAacSequenceHeader(byte[] audioSpecificConfig, int timestampMs) throws IOException {
+        if (audioSpecificConfig == null || audioSpecificConfig.length == 0) return;
         byte[] packet = new byte[2 + audioSpecificConfig.length];
         packet[0] = (byte) 0xAF; // AAC, 44kHz, 16-bit, stereo
         packet[1] = 0x00;        // AAC sequence header
@@ -355,6 +519,7 @@ public class RtmpClient {
     }
 
     public void sendAacFrame(byte[] rawAac, int timestampMs) throws IOException {
+        if (rawAac == null || rawAac.length == 0) return;
         byte[] packet = new byte[2 + rawAac.length];
         packet[0] = (byte) 0xAF; // AAC, 44kHz, 16-bit, stereo
         packet[1] = 0x01;        // raw AAC frame
@@ -372,69 +537,61 @@ public class RtmpClient {
 
     private void sendMessage(int csid, int timestampMs, int typeId, int msgStreamId, byte[] payload)
             throws IOException {
-        if (closed) throw new IOException("RTMP connection closed");
+        if (closed) throw new RtmpException("RTMP connection closed", false);
         int ts = Math.max(0, timestampMs);
         boolean extTs = ts >= 0xFFFFFF;
         int headerTs = extTs ? 0xFFFFFF : ts;
         int len = payload.length;
 
         synchronized (sendLock) {
-            if (closed || out == null) throw new IOException("RTMP connection closed");
-            // FMT 0 full 11-byte message header
-            out.write(csid & 0x3F);
-            out.write((headerTs >> 16) & 0xFF);
-            out.write((headerTs >> 8) & 0xFF);
-            out.write(headerTs & 0xFF);
-            out.write((len >> 16) & 0xFF);
-            out.write((len >> 8) & 0xFF);
-            out.write(len & 0xFF);
-            out.write(typeId & 0xFF);
-            // Message stream ID is little-endian
-            out.write(msgStreamId & 0xFF);
-            out.write((msgStreamId >> 8) & 0xFF);
-            out.write((msgStreamId >> 16) & 0xFF);
-            out.write((msgStreamId >> 24) & 0xFF);
+            BufferedOutputStream o = out;
+            if (closed || o == null) throw new RtmpException("RTMP connection closed", false);
+            o.write(csid & 0x3F);
+            o.write((headerTs >> 16) & 0xFF);
+            o.write((headerTs >> 8) & 0xFF);
+            o.write(headerTs & 0xFF);
+            o.write((len >> 16) & 0xFF);
+            o.write((len >> 8) & 0xFF);
+            o.write(len & 0xFF);
+            o.write(typeId & 0xFF);
+            o.write(msgStreamId & 0xFF);
+            o.write((msgStreamId >> 8) & 0xFF);
+            o.write((msgStreamId >> 16) & 0xFF);
+            o.write((msgStreamId >> 24) & 0xFF);
             if (extTs) {
-                out.write((ts >> 24) & 0xFF);
-                out.write((ts >> 16) & 0xFF);
-                out.write((ts >> 8) & 0xFF);
-                out.write(ts & 0xFF);
+                o.write((ts >> 24) & 0xFF);
+                o.write((ts >> 16) & 0xFF);
+                o.write((ts >> 8) & 0xFF);
+                o.write(ts & 0xFF);
             }
 
             int offset = 0;
             while (offset < len) {
                 int chunk = Math.min(OUT_CHUNK_SIZE, len - offset);
-                out.write(payload, offset, chunk);
+                o.write(payload, offset, chunk);
                 offset += chunk;
                 if (offset < len) {
-                    out.write(0xC0 | (csid & 0x3F)); // FMT 3 continuation
+                    o.write(0xC0 | (csid & 0x3F)); // FMT 3 continuation
                     if (extTs) {
-                        out.write((ts >> 24) & 0xFF);
-                        out.write((ts >> 16) & 0xFF);
-                        out.write((ts >> 8) & 0xFF);
-                        out.write(ts & 0xFF);
+                        o.write((ts >> 24) & 0xFF);
+                        o.write((ts >> 16) & 0xFF);
+                        o.write((ts >> 8) & 0xFF);
+                        o.write(ts & 0xFF);
                     }
                 }
             }
-            out.flush();
+            o.flush();
         }
     }
 
-    /** Drains any pending server messages (ping requests, chunk size changes) without blocking. */
+    /** No-op retained for compatibility; incoming control frames are handled by the background reader thread. */
     public void drainIncoming() {
-        if (closed || in == null) return;
-        try {
-            while (in.available() > 0 && !closed) {
-                RtmpMessage msg = readMessage();
-                if (msg == null) break;
-                handleProtocolControl(msg);
-            }
-        } catch (Throwable ignored) { }
+        // Handled continuously on rtmp-reader thread.
     }
 
     private double waitForCommandResult(int expectedTx, String label) throws IOException {
-        long deadline = System.currentTimeMillis() + 12000L;
-        while (System.currentTimeMillis() < deadline && !closed) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+        while (System.nanoTime() < deadlineNanos && !closed) {
             RtmpMessage msg = readMessage();
             if (handleProtocolControl(msg)) continue;
             if (msg.typeId == MSG_CMD_AMF0) {
@@ -443,17 +600,17 @@ public class RtmpClient {
                     return cmd.resultNumber;
                 }
                 if ("_error".equals(cmd.name) && Math.round(cmd.txId) == expectedTx) {
-                    throw new IOException("RTMP " + label + " rejected"
-                            + (cmd.description.isEmpty() ? "" : ": " + redact(cmd.description)));
+                    throw new RtmpException("RTMP " + label + " rejected"
+                            + (cmd.description.isEmpty() ? "" : ": " + redact(cmd.description)), true);
                 }
             }
         }
-        throw new IOException("RTMP timed out waiting for " + label);
+        throw new RtmpException("RTMP timed out waiting for " + label, false);
     }
 
     private void waitForPublishStart() throws IOException {
-        long deadline = System.currentTimeMillis() + 12000L;
-        while (System.currentTimeMillis() < deadline && !closed) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+        while (System.nanoTime() < deadlineNanos && !closed) {
             RtmpMessage msg = readMessage();
             if (handleProtocolControl(msg)) continue;
             if (msg.typeId == MSG_CMD_AMF0) {
@@ -464,16 +621,16 @@ public class RtmpClient {
                     }
                     if ("error".equalsIgnoreCase(cmd.level) || cmd.code.contains("Failed")
                             || cmd.code.contains("BadName") || cmd.code.contains("Denied")) {
-                        throw new IOException("Stream rejected (" + cmd.code + ")"
-                                + (cmd.description.isEmpty() ? "" : ": " + redact(cmd.description)));
+                        throw new RtmpException("Stream rejected (" + cmd.code + ")"
+                                + (cmd.description.isEmpty() ? "" : ": " + redact(cmd.description)), true);
                     }
                 } else if ("_error".equals(cmd.name)) {
-                    throw new IOException("RTMP publish rejected"
-                            + (cmd.description.isEmpty() ? "" : ": " + redact(cmd.description)));
+                    throw new RtmpException("RTMP publish rejected"
+                            + (cmd.description.isEmpty() ? "" : ": " + redact(cmd.description)), true);
                 }
             }
         }
-        throw new IOException("Timed out waiting for RTMP publish confirmation");
+        throw new RtmpException("Timed out waiting for RTMP publish confirmation", false);
     }
 
     private boolean handleProtocolControl(RtmpMessage msg) throws IOException {
@@ -485,6 +642,14 @@ public class RtmpClient {
             if (sz > 0 && sz <= 65536) inChunkSize = sz;
             return true;
         }
+        if (msg.typeId == MSG_WINDOW_ACK && msg.payload.length >= 4) {
+            int win = ((msg.payload[0] & 0xFF) << 24)
+                    | ((msg.payload[1] & 0xFF) << 16)
+                    | ((msg.payload[2] & 0xFF) << 8)
+                    | (msg.payload[3] & 0xFF);
+            if (win > 0) windowAckSize = win;
+            return true;
+        }
         if (msg.typeId == MSG_USER_CONTROL && msg.payload.length >= 6) {
             int eventType = ((msg.payload[0] & 0xFF) << 8) | (msg.payload[1] & 0xFF);
             if (eventType == 6) { // Ping request
@@ -494,54 +659,85 @@ public class RtmpClient {
             }
             return true;
         }
-        return msg.typeId == MSG_ABORT || msg.typeId == MSG_ACK
-                || msg.typeId == MSG_WINDOW_ACK || msg.typeId == MSG_SET_PEER_BW;
+        return msg.typeId == MSG_ABORT || msg.typeId == MSG_ACK || msg.typeId == MSG_SET_PEER_BW;
+    }
+
+    private int readByte() throws IOException {
+        DataInputStream s = in;
+        if (s == null) throw new EOFException("RTMP closed");
+        int b = s.read();
+        if (b < 0) throw new EOFException("RTMP server closed connection");
+        long total = totalBytesRead.incrementAndGet();
+        maybeSendAck(total);
+        return b;
+    }
+
+    private void readFully(byte[] dst) throws IOException {
+        DataInputStream s = in;
+        if (s == null) throw new EOFException("RTMP closed");
+        s.readFully(dst);
+        long total = totalBytesRead.addAndGet(dst.length);
+        maybeSendAck(total);
+    }
+
+    private void maybeSendAck(long total) {
+        int win = windowAckSize;
+        if (win > 0 && connected && !closed && (total - lastAckSent) >= win) {
+            lastAckSent = total;
+            try { sendAck((int) total); } catch (Throwable ignored) { }
+        }
     }
 
     private RtmpMessage readMessage() throws IOException {
         while (!closed) {
-            int b0 = in.read();
-            if (b0 < 0) throw new EOFException("RTMP server closed connection");
+            int b0 = readByte();
             int fmt = (b0 >> 6) & 0x03;
             int csid = b0 & 0x3F;
             if (csid == 0) {
-                csid = 64 + in.readUnsignedByte();
+                csid = 64 + readByte();
             } else if (csid == 1) {
-                csid = 64 + in.readUnsignedByte() + (in.readUnsignedByte() << 8);
+                csid = 64 + readByte() + (readByte() << 8);
             }
             ChunkState st = inChunks.get(csid);
             if (st == null) {
+                if (inChunks.size() >= MAX_IN_CHUNK_STATES) inChunks.clear();
                 st = new ChunkState();
                 inChunks.put(csid, st);
             }
             if (fmt == 0) {
                 st.timestamp = readU24();
                 st.msgLength = readU24();
-                st.typeId = in.readUnsignedByte();
+                st.typeId = readByte();
                 st.streamId = readI32LE();
-                if (st.timestamp == 0xFFFFFF) st.timestamp = in.readInt();
-                st.data = new ByteArrayOutputStream(st.msgLength);
+                if (st.timestamp == 0xFFFFFF) st.timestamp = readI32BE();
+                if (st.msgLength < 0 || st.msgLength > MAX_IN_MSG_BYTES) {
+                    throw new RtmpException("Invalid RTMP message length: " + st.msgLength, false);
+                }
+                st.data = new ByteArrayOutputStream(Math.min(st.msgLength, 65536));
             } else if (fmt == 1) {
                 int delta = readU24();
                 st.msgLength = readU24();
-                st.typeId = in.readUnsignedByte();
-                if (delta == 0xFFFFFF) delta = in.readInt();
+                st.typeId = readByte();
+                if (delta == 0xFFFFFF) delta = readI32BE();
                 st.timestamp += delta;
-                st.data = new ByteArrayOutputStream(st.msgLength);
+                if (st.msgLength < 0 || st.msgLength > MAX_IN_MSG_BYTES) {
+                    throw new RtmpException("Invalid RTMP message length: " + st.msgLength, false);
+                }
+                st.data = new ByteArrayOutputStream(Math.min(st.msgLength, 65536));
             } else if (fmt == 2) {
                 int delta = readU24();
-                if (delta == 0xFFFFFF) delta = in.readInt();
+                if (delta == 0xFFFFFF) delta = readI32BE();
                 st.timestamp += delta;
-                if (st.data == null) st.data = new ByteArrayOutputStream(st.msgLength);
+                if (st.data == null) st.data = new ByteArrayOutputStream(Math.min(st.msgLength, 65536));
             } else {
-                if (st.data == null) st.data = new ByteArrayOutputStream(st.msgLength);
+                if (st.data == null) st.data = new ByteArrayOutputStream(Math.min(st.msgLength, 65536));
             }
 
             int remaining = st.msgLength - st.data.size();
             int toRead = Math.min(inChunkSize, Math.max(0, remaining));
             if (toRead > 0) {
                 byte[] chunk = new byte[toRead];
-                in.readFully(chunk);
+                readFully(chunk);
                 st.data.write(chunk);
             }
             if (st.data.size() >= st.msgLength) {
@@ -554,21 +750,24 @@ public class RtmpClient {
     }
 
     private int readU24() throws IOException {
-        return (in.readUnsignedByte() << 16) | (in.readUnsignedByte() << 8) | in.readUnsignedByte();
+        return (readByte() << 16) | (readByte() << 8) | readByte();
+    }
+
+    private int readI32BE() throws IOException {
+        return (readByte() << 24) | (readByte() << 16) | (readByte() << 8) | readByte();
     }
 
     private int readI32LE() throws IOException {
-        return in.readUnsignedByte()
-                | (in.readUnsignedByte() << 8)
-                | (in.readUnsignedByte() << 16)
-                | (in.readUnsignedByte() << 24);
+        return readByte() | (readByte() << 8) | (readByte() << 16) | (readByte() << 24);
     }
 
     public String redact(String s) {
-        if (s == null || streamName == null || streamName.isEmpty()) return s == null ? "" : s;
+        if (s == null) return "";
+        if (streamName == null || streamName.isEmpty()) return s;
         return s.replace(streamName, "***");
     }
 
+    /** Sends FCUnpublish/deleteStream and closes the socket (call from a background thread only). */
     public void close() {
         if (closed) return;
         if (connected) {
@@ -589,12 +788,23 @@ public class RtmpClient {
                 sendMessage(CSID_COMMAND, 0, MSG_CMD_AMF0, streamId, buf.toByteArray());
             } catch (Throwable ignored) { }
         }
+        closeImmediate();
+    }
+
+    /** Immediately marks closed and tears down the socket with zero network writes (safe from any thread). */
+    public void closeImmediate() {
         closed = true;
         connected = false;
-        try { if (socket != null) socket.close(); } catch (Throwable ignored) { }
+        final Socket s = socket;
         socket = null;
         in = null;
         out = null;
+        Thread rt = readerThread;
+        readerThread = null;
+        if (rt != null) rt.interrupt();
+        if (s != null) {
+            try { s.close(); } catch (Throwable ignored) { }
+        }
     }
 
     // ------------------------------------------------------------------ AMF0 helpers
@@ -657,7 +867,7 @@ public class RtmpClient {
             if (name instanceof String) cmd.name = (String) name;
             Object tx = readAmfValue(bb, cmd);
             if (tx instanceof Number) cmd.txId = ((Number) tx).doubleValue();
-            readAmfValue(bb, cmd); // command object (often null or props)
+            readAmfValue(bb, cmd);
             Object extra = readAmfValue(bb, cmd);
             if (extra instanceof Number) cmd.resultNumber = ((Number) extra).doubleValue();
         } catch (Throwable ignored) { }

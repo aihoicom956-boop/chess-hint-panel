@@ -181,9 +181,9 @@ public class CalibrationView extends View {
                 return true;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                if (mode == 10 && btnAuto.contains(vx, vy)) l.onCalibAuto();
-                else if (mode == 11 && btnSave.contains(vx, vy)) l.onCalibSave(new Rect(rect));
-                else if (mode == 12 && btnCancel.contains(vx, vy)) l.onCalibCancel();
+                if (mode == 10 && btnAuto.contains(vx, vy) && l != null) l.onCalibAuto();
+                else if (mode == 11 && btnSave.contains(vx, vy) && l != null) l.onCalibSave(new Rect(rect));
+                else if (mode == 12 && btnCancel.contains(vx, vy) && l != null) l.onCalibCancel();
                 mode = 0;
                 return true;
         }

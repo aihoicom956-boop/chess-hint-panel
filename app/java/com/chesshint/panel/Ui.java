@@ -114,14 +114,15 @@ public class Ui {
 
     /** one option inside a segmented row */
     public static TextView chip(Context c, String s, boolean selected, View.OnClickListener l) {
-        TextView t = text(c, s, 12.5f, selected ? 0xFF06210F : TEXT, selected);
+        TextView t = text(c, s, 11.5f, selected ? 0xFF06210F : TEXT, selected);
+        t.setSingleLine(true);
         t.setGravity(Gravity.CENTER);
         t.setBackground(round(selected ? CHIP_SEL : CHIP, selected ? 0 : CARD_BORDER, c, 11));
-        t.setPadding(dp(c, 6), dp(c, 11), dp(c, 6), dp(c, 11));
+        t.setPadding(dp(c, 3), dp(c, 11), dp(c, 3), dp(c, 11));
         t.setOnClickListener(l);
         t.setClickable(true);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        p.rightMargin = dp(c, 6);
+        p.rightMargin = dp(c, 4);
         t.setLayoutParams(p);
         return t;
     }

@@ -22,9 +22,9 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Build Tools 34.0.0 & NDK
+      - name: Install Build Tools 35.0.0 & NDK
         run: |
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125"
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;26.1.10909125"
 
       - name: Build Native Stockfish Engine
         run: |
@@ -32,11 +32,15 @@ jobs:
           bash tools/build-stockfish-android.sh
 
       - name: Compile APK Classes & Resources
+        env:
+          ANDROID_BUILD_TOOLS: ${{ env.ANDROID_HOME }}/build-tools/35.0.0
+          ANDROID_JAR: ${{ env.ANDROID_HOME }}/platforms/android-35/android.jar
         run: |
           bash tools/build-apk.sh
 
       - name: Package & Sign Release APK
         env:
+          ANDROID_BUILD_TOOLS: ${{ env.ANDROID_HOME }}/build-tools/35.0.0
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}

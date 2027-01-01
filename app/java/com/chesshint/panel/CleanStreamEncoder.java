@@ -3,6 +3,7 @@ package com.chesshint.panel;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.os.Bundle;
 import android.view.Surface;
 
 import java.nio.ByteBuffer;
@@ -14,15 +15,28 @@ import java.util.List;
  * Encodes a single-app MediaProjection VirtualDisplay Surface into H.264 (AVC) and pushes it
  * over {@link RtmpClient} along with a silent AAC-LC keepalive audio stream (no mic permission
  * required; ensures platforms like TikTok Live accept the broadcast cleanly).
+ *
+ * Hardened for Android 15 (SDK 35):
+ *  - Never blocks or performs network I/O on the main thread when stop() is called.
+ *  - Single-owner resource cleanup inside runStream() finally (no concurrent MediaCodec release crash).
+ *  - Initializes firstPtsUs ONLY on the first non-config frame (fixes 13-hour PTS jump on OEM encoders).
+ *  - Automatic bounded reconnection (up to 3 retries with backoff) on transient network drops while
+ *    failing fast on permanent config/auth errors.
  */
 public class CleanStreamEncoder {
 
     public interface Callback {
         void onConnecting();
+        void onReconnecting(int attempt, int maxAttempts);
         void onLive();
         void onError(String message);
         void onStopped();
     }
+
+    private static final int MAX_RECONNECTS = 3;
+    private static final int AUDIO_SAMPLE_RATE = 44100;
+    private static final int AUDIO_BITRATE = 64000;
+    private static final byte[] AAC_SPECIFIC_CONFIG = new byte[]{0x12, 0x10}; // AAC-LC, 44.1kHz, stereo
 
     private final int width;
     private final int height;
@@ -32,22 +46,21 @@ public class CleanStreamEncoder {
     private final String streamKey;
     private final Callback callback;
 
+    private final Object resourceLock = new Object();
     private MediaCodec videoEncoder;
     private Surface inputSurface;
-    private RtmpClient rtmp;
+    private volatile RtmpClient rtmp;
     private Thread videoThread;
-    private Thread audioThread;
+    private volatile Thread audioThread;
 
     private volatile boolean running;
-    private volatile long startedAtMs;
+    private volatile boolean audioRunning;
+    private volatile boolean encoderStarted;
+    private volatile long startedAtNanos;
 
     private byte[] sps;
     private byte[] pps;
     private boolean avcHeaderSent;
-
-    private static final int AUDIO_SAMPLE_RATE = 44100;
-    private static final int AUDIO_BITRATE = 64000;
-    private static final byte[] AAC_SPECIFIC_CONFIG = new byte[]{0x12, 0x10}; // AAC-LC, 44.1kHz, stereo
 
     public CleanStreamEncoder(int width, int height, int fps, int videoBitrate,
                               String serverUrl, String streamKey, Callback callback) {
@@ -75,6 +88,7 @@ public class CleanStreamEncoder {
         } catch (Throwable ignored) {
             if (videoEncoder != null) {
                 try { videoEncoder.release(); } catch (Throwable ignored2) { }
+                videoEncoder = null;
             }
             MediaFormat fallback = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
             fallback.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
@@ -93,131 +107,200 @@ public class CleanStreamEncoder {
         running = true;
         if (callback != null) callback.onConnecting();
         videoThread = new Thread(this::runStream, "tiktok-live-rtmp");
+        videoThread.setDaemon(true);
         videoThread.start();
     }
 
     private void runStream() {
         boolean failed = false;
+        int reconnects = 0;
+        byte[] silentAac = encodeSingleSilentAacFrame();
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long firstPtsUs = -1;
+        int lastTsMs = 0;
+
         try {
-            rtmp = new RtmpClient();
-            rtmp.connectAndPublish(serverUrl, streamKey, 12000);
-            if (!running) {
-                return;
-            }
-            rtmp.sendMetaData(width, height, videoBitrate / 1000, fps, AUDIO_BITRATE / 1000, AUDIO_SAMPLE_RATE);
-            rtmp.sendAacSequenceHeader(AAC_SPECIFIC_CONFIG, 0);
-
-            startedAtMs = System.currentTimeMillis();
-            videoEncoder.start();
-            startSilentAudioKeepalive();
-
-            if (callback != null) callback.onLive();
-
-            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            long firstPtsUs = -1;
-            int lastTsMs = 0;
-
             while (running) {
-                rtmp.drainIncoming();
-                int idx = videoEncoder.dequeueOutputBuffer(info, 25000);
-                if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    continue;
-                }
-                if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    extractCsd(videoEncoder.getOutputFormat());
-                    maybeSendAvcHeader(lastTsMs);
-                    continue;
-                }
-                if (idx < 0) continue;
-
+                RtmpClient client = null;
+                boolean reachedLive = false;
                 try {
-                    ByteBuffer buf = videoEncoder.getOutputBuffer(idx);
-                    if (buf != null && info.size > 0) {
-                        buf.position(info.offset);
-                        buf.limit(info.offset + info.size);
-                        byte[] data = new byte[info.size];
-                        buf.get(data);
+                    client = new RtmpClient();
+                    rtmp = client;
+                    client.connectAndPublish(serverUrl, streamKey, 12000);
+                    if (!running) return;
 
-                        if (firstPtsUs < 0) firstPtsUs = info.presentationTimeUs;
-                        int tsMs = (int) Math.max(lastTsMs, (info.presentationTimeUs - firstPtsUs) / 1000L);
-                        lastTsMs = tsMs;
+                    client.sendMetaData(width, height, videoBitrate / 1000, fps,
+                            silentAac != null ? AUDIO_BITRATE / 1000 : 0, AUDIO_SAMPLE_RATE);
+                    if (silentAac != null) {
+                        client.sendAacSequenceHeader(AAC_SPECIFIC_CONFIG, 0);
+                    }
 
-                        boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
-                        boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                    avcHeaderSent = false;
+                    firstPtsUs = -1;
+                    lastTsMs = 0;
+                    startedAtNanos = System.nanoTime();
 
-                        if (isConfig) {
-                            parseAnnexBConfig(data);
-                            maybeSendAvcHeader(tsMs);
-                        } else {
-                            List<byte[]> nalus = splitAnnexBNalus(data);
-                            for (byte[] nalu : nalus) {
-                                if (nalu.length == 0) continue;
-                                int type = nalu[0] & 0x1F;
-                                if (type == 7) { // SPS
-                                    if (sps == null || !Arrays.equals(sps, nalu)) {
-                                        sps = nalu;
-                                        avcHeaderSent = false;
+                    if (!encoderStarted && videoEncoder != null) {
+                        videoEncoder.start();
+                        encoderStarted = true;
+                    } else if (videoEncoder != null) {
+                        // Request an immediate keyframe so reconnected viewers get a clean picture instantly.
+                        try {
+                            Bundle req = new Bundle();
+                            req.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                            videoEncoder.setParameters(req);
+                        } catch (Throwable ignored) { }
+                    }
+
+                    reachedLive = true;
+                    reconnects = 0;
+                    if (silentAac != null) startSilentAudioKeepalive(client, silentAac);
+                    if (callback != null) callback.onLive();
+
+                    while (running) {
+                        client.checkAlive();
+                        MediaCodec enc = videoEncoder;
+                        if (enc == null) break;
+                        int idx = enc.dequeueOutputBuffer(info, 25000);
+                        if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                            continue;
+                        }
+                        if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            extractCsd(enc.getOutputFormat());
+                            maybeSendAvcHeader(client, lastTsMs);
+                            continue;
+                        }
+                        if (idx < 0) continue;
+
+                        try {
+                            ByteBuffer buf = enc.getOutputBuffer(idx);
+                            if (buf != null && info.size > 0) {
+                                buf.position(info.offset);
+                                buf.limit(info.offset + info.size);
+                                byte[] data = new byte[info.size];
+                                buf.get(data);
+
+                                boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                                boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+
+                                if (isConfig) {
+                                    parseAnnexBConfig(data);
+                                    maybeSendAvcHeader(client, lastTsMs);
+                                } else {
+                                    if (firstPtsUs < 0) firstPtsUs = info.presentationTimeUs;
+                                    int tsMs = (int) Math.max(lastTsMs, (info.presentationTimeUs - firstPtsUs) / 1000L);
+                                    lastTsMs = tsMs;
+
+                                    List<byte[]> nalus = splitAnnexBNalus(data);
+                                    for (byte[] nalu : nalus) {
+                                        if (nalu.length == 0) continue;
+                                        int type = nalu[0] & 0x1F;
+                                        if (type == 7) { // SPS
+                                            if (sps == null || !Arrays.equals(sps, nalu)) {
+                                                sps = nalu;
+                                                avcHeaderSent = false;
+                                            }
+                                            continue;
+                                        }
+                                        if (type == 8) { // PPS
+                                            if (pps == null || !Arrays.equals(pps, nalu)) {
+                                                pps = nalu;
+                                                avcHeaderSent = false;
+                                            }
+                                            continue;
+                                        }
+                                        if (type == 9) { // AUD
+                                            continue;
+                                        }
+                                        maybeSendAvcHeader(client, tsMs);
+                                        if (avcHeaderSent) {
+                                            boolean idr = (type == 5) || isKey;
+                                            client.sendAvcNalu(nalu, idr, tsMs);
+                                        }
                                     }
-                                    continue;
-                                }
-                                if (type == 8) { // PPS
-                                    if (pps == null || !Arrays.equals(pps, nalu)) {
-                                        pps = nalu;
-                                        avcHeaderSent = false;
-                                    }
-                                    continue;
-                                }
-                                if (type == 9) { // AUD
-                                    continue;
-                                }
-                                maybeSendAvcHeader(tsMs);
-                                if (avcHeaderSent) {
-                                    boolean idr = (type == 5) || isKey;
-                                    rtmp.sendAvcNalu(nalu, idr, tsMs);
                                 }
                             }
+                        } finally {
+                            try { enc.releaseOutputBuffer(idx, false); } catch (Throwable ignored) { }
                         }
                     }
-                } finally {
-                    videoEncoder.releaseOutputBuffer(idx, false);
+
+                    // Normal user stop
+                    stopAudioThread();
+                    try { client.close(); } catch (Throwable ignored) { }
+                    rtmp = null;
+                    break;
+                } catch (Throwable t) {
+                    stopAudioThread();
+                    String msg = t.getMessage();
+                    if (client != null) msg = client.redact(msg);
+                    if (msg == null || msg.isEmpty()) msg = t.getClass().getSimpleName();
+                    boolean permanent = (t instanceof RtmpClient.RtmpException)
+                            && ((RtmpClient.RtmpException) t).permanent;
+                    if (client != null) {
+                        try { client.closeImmediate(); } catch (Throwable ignored) { }
+                    }
+                    rtmp = null;
+
+                    if (!running) break;
+
+                    // Retry only on transient disconnects (not bad URL / bad stream key / DNS / TLS errors)
+                    if (!permanent && reachedLive && reconnects < MAX_RECONNECTS) {
+                        reconnects++;
+                        if (callback != null) callback.onReconnecting(reconnects, MAX_RECONNECTS);
+                        long waitMs = reconnects * 2000L;
+                        try {
+                            Thread.sleep(waitMs);
+                        } catch (InterruptedException ignored) {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    failed = true;
+                    if (callback != null) callback.onError(msg);
+                    break;
                 }
-            }
-        } catch (Throwable t) {
-            if (running) {
-                failed = true;
-                String msg = t.getMessage();
-                if (rtmp != null) msg = rtmp.redact(msg);
-                if (msg == null || msg.isEmpty()) msg = t.getClass().getSimpleName();
-                if (callback != null) callback.onError(msg);
             }
         } finally {
             running = false;
+            stopAudioThread();
             cleanupResources();
             if (!failed && callback != null) callback.onStopped();
         }
     }
 
-    /** Generates one valid silent AAC-LC frame with MediaCodec and sends it every ~23.2ms. */
-    private void startSilentAudioKeepalive() {
-        audioThread = new Thread(() -> {
-            byte[] silentAac = encodeSingleSilentAacFrame();
-            if (silentAac == null || silentAac.length == 0) return;
+    private void startSilentAudioKeepalive(final RtmpClient client, final byte[] silentAac) {
+        stopAudioThread();
+        audioRunning = true;
+        final long baseNanos = startedAtNanos;
+        Thread at = new Thread(() -> {
             long frameCount = 0;
-            while (running && rtmp != null && rtmp.isConnected()) {
+            while (running && audioRunning && client.isConnected()) {
                 try {
                     int tsMs = (int) Math.round(frameCount * 1024000.0 / AUDIO_SAMPLE_RATE);
-                    rtmp.sendAacFrame(silentAac, tsMs);
+                    client.sendAacFrame(silentAac, tsMs);
                     frameCount++;
-                    long nextAt = startedAtMs + Math.round(frameCount * 1024.0 * 1000.0 / AUDIO_SAMPLE_RATE);
-                    long sleepMs = nextAt - System.currentTimeMillis();
+                    long nextAtNanos = baseNanos + Math.round(frameCount * 1024.0 * 1_000_000_000.0 / AUDIO_SAMPLE_RATE);
+                    long sleepMs = (nextAtNanos - System.nanoTime()) / 1_000_000L;
                     if (sleepMs > 0) Thread.sleep(Math.min(sleepMs, 50L));
                 } catch (Throwable ignored) {
                     break;
                 }
             }
         }, "tiktok-live-aac");
-        audioThread.setDaemon(true);
-        audioThread.start();
+        at.setDaemon(true);
+        audioThread = at;
+        at.start();
+    }
+
+    private void stopAudioThread() {
+        audioRunning = false;
+        Thread at = audioThread;
+        audioThread = null;
+        if (at != null) {
+            at.interrupt();
+        }
     }
 
     private static byte[] encodeSingleSilentAacFrame() {
@@ -233,7 +316,7 @@ public class CleanStreamEncoder {
 
             byte[] pcmSilence = new byte[1024 * 2 * 2]; // 1024 stereo 16-bit samples of silence
             MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
-            for (int attempt = 0; attempt < 12; attempt++) {
+            for (int attempt = 0; attempt < 16; attempt++) {
                 int inIdx = aac.dequeueInputBuffer(10000);
                 if (inIdx >= 0) {
                     ByteBuffer ib = aac.getInputBuffer(inIdx);
@@ -268,6 +351,7 @@ public class CleanStreamEncoder {
     }
 
     private void extractCsd(MediaFormat format) {
+        if (format == null) return;
         ByteBuffer csd0 = format.getByteBuffer("csd-0");
         ByteBuffer csd1 = format.getByteBuffer("csd-1");
         if (csd0 != null) {
@@ -297,9 +381,9 @@ public class CleanStreamEncoder {
         }
     }
 
-    private void maybeSendAvcHeader(int tsMs) throws Exception {
-        if (!avcHeaderSent && sps != null && pps != null && rtmp != null) {
-            rtmp.sendAvcSequenceHeader(sps, pps, tsMs);
+    private void maybeSendAvcHeader(RtmpClient client, int tsMs) throws Exception {
+        if (!avcHeaderSent && sps != null && pps != null && client != null) {
+            client.sendAvcSequenceHeader(sps, pps, tsMs);
             avcHeaderSent = true;
         }
     }
@@ -334,30 +418,50 @@ public class CleanStreamEncoder {
         return out;
     }
 
+    /**
+     * Non-blocking stop safe to call on the main UI thread.
+     * Signals shutdown, interrupts worker threads, and closes the socket immediately so I/O unblocks.
+     * MediaCodec & Surface are released deterministically by runStream()'s finally block once started.
+     */
     public void stop() {
         running = false;
-        if (rtmp != null) {
-            try { rtmp.close(); } catch (Throwable ignored) { }
+        stopAudioThread();
+        final RtmpClient client = rtmp;
+        if (client != null) {
+            Thread closer = new Thread(() -> {
+                try { client.closeImmediate(); } catch (Throwable ignored) { }
+            }, "rtmp-close");
+            closer.setDaemon(true);
+            closer.start();
         }
-        if (videoThread != null) {
-            try { videoThread.join(1200); } catch (InterruptedException ignored) { }
+        Thread vt = videoThread;
+        if (vt != null) {
+            vt.interrupt();
+        } else {
+            // start() was never called (e.g. prepareSurface() succeeded then createVirtualDisplay() failed)
+            cleanupResources();
         }
-        cleanupResources();
     }
 
-    private synchronized void cleanupResources() {
-        if (rtmp != null) {
-            try { rtmp.close(); } catch (Throwable ignored) { }
+    private void cleanupResources() {
+        synchronized (resourceLock) {
+            RtmpClient client = rtmp;
             rtmp = null;
-        }
-        if (videoEncoder != null) {
-            try { videoEncoder.stop(); } catch (Throwable ignored) { }
-            try { videoEncoder.release(); } catch (Throwable ignored) { }
-            videoEncoder = null;
-        }
-        if (inputSurface != null) {
-            try { inputSurface.release(); } catch (Throwable ignored) { }
-            inputSurface = null;
+            if (client != null) {
+                try { client.closeImmediate(); } catch (Throwable ignored) { }
+            }
+            if (videoEncoder != null) {
+                if (encoderStarted) {
+                    try { videoEncoder.stop(); } catch (Throwable ignored) { }
+                    encoderStarted = false;
+                }
+                try { videoEncoder.release(); } catch (Throwable ignored) { }
+                videoEncoder = null;
+            }
+            if (inputSurface != null) {
+                try { inputSurface.release(); } catch (Throwable ignored) { }
+                inputSurface = null;
+            }
         }
     }
 }

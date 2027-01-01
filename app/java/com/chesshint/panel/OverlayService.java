@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
@@ -17,8 +18,10 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Gravity;
@@ -39,8 +42,8 @@ import java.util.Locale;
  * Key lifecycle guarantees:
  *  - markStarting() prevents MainActivity.onResume() from thinking the service is stopped while
  *    startForeground() is completing.
- *  - Every path through onStartCommand() satisfies startForeground() so Android never throws
- *    ForegroundServiceDidNotStartInTimeException.
+ *  - Every path through onStartCommand() satisfies startForeground(specialUse) on API 34+ so
+ *    Android 14/15 never throws MissingForegroundServiceTypeException.
  */
 public class OverlayService extends Service implements
         BubbleView.Listener, PanelView.Listener, CalibrationView.Listener, BoardEditorView.Listener {
@@ -51,18 +54,19 @@ public class OverlayService extends Service implements
 
     private static volatile OverlayService INSTANCE;
 
-    private static volatile long startingAt = 0;
+    private static volatile long startingAtElapsed = 0;
 
     public static void markStarting() {
-        startingAt = System.currentTimeMillis();
+        startingAtElapsed = SystemClock.elapsedRealtime();
     }
 
     public static void clearStarting() {
-        startingAt = 0;
+        startingAtElapsed = 0;
     }
 
     public static boolean isStarting() {
-        return System.currentTimeMillis() - startingAt < 6000;
+        long t = startingAtElapsed;
+        return t != 0 && (SystemClock.elapsedRealtime() - t) < 6000L;
     }
 
     private static final ArrayList<View> LIVE_VIEWS = new ArrayList<>();
@@ -348,10 +352,18 @@ public class OverlayService extends Service implements
         grab = g;
         startingCapture = false;
 
-        worker.post(() -> {
+        final Handler w = worker;
+        if (w == null) {
+            releaseCaptureOnly();
+            captureProblem("Worker thread unavailable — please restart the panel");
+            return;
+        }
+
+        w.post(() -> {
             if (destroyed || grab != g) return;
+            Bitmap first = null;
             try {
-                Bitmap first = g.grabWait(4500);
+                first = g.grabWait(4500);
                 if (first == null) {
                     if (destroyed || grab != g) return;
                     final String err = g.lastError();
@@ -365,7 +377,6 @@ public class OverlayService extends Service implements
                 }
                 CrashGuard.step(this, "first frame OK " + first.getWidth() + "x" + first.getHeight());
                 if (g.lastFrameLookedBlank()) {
-                    first.recycle();
                     postSafe(() -> {
                         ensureWindows();
                         captureProblem("The picture is coming through empty/black — your chess app may block "
@@ -373,7 +384,6 @@ public class OverlayService extends Service implements
                     });
                     return;
                 }
-                first.recycle();
             } catch (OutOfMemoryError oom) {
                 CrashGuard.record(this, "capture start (memory)", oom);
                 postSafe(() -> captureProblem("Not enough memory — close some apps and press RETRY"));
@@ -382,13 +392,17 @@ public class OverlayService extends Service implements
                 CrashGuard.record(this, "capture start", t);
                 postSafe(() -> captureProblem("Screen capture error: " + describe(t)));
                 return;
+            } finally {
+                if (first != null && !first.isRecycled()) {
+                    try { first.recycle(); } catch (Throwable ignored) { }
+                }
             }
             postSafe(() -> {
                 lastProblem = "";
                 CrashGuard.clearLastProblem();
                 ensureWindows();
                 updateNotification("Ready — tap the ♞ button");
-                if (prefs.hasRect()) {
+                if (prefs.hasRect() && overlay != null) {
                     overlay.board = prefs.boardRect();
                     overlay.invalidate();
                 }
@@ -400,7 +414,11 @@ public class OverlayService extends Service implements
 
     private boolean goForeground(String text) {
         try {
-            startForeground(NOTIF_ID, buildNotification(text));
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, buildNotification(text), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIF_ID, buildNotification(text));
+            }
             return true;
         } catch (Throwable t) {
             CrashGuard.record(this, "startForeground", t);
@@ -418,7 +436,8 @@ public class OverlayService extends Service implements
     }
 
     public static String lastProblem() {
-        return INSTANCE == null ? "" : (INSTANCE.lastProblem == null ? "" : INSTANCE.lastProblem);
+        OverlayService s = INSTANCE;
+        return s == null ? "" : (s.lastProblem == null ? "" : s.lastProblem);
     }
 
     private static String describe(Throwable t) {
@@ -428,6 +447,17 @@ public class OverlayService extends Service implements
 
     private void ensureWindows() {
         if (destroyed || INSTANCE != this) return;
+        if (wm == null) {
+            toast("Window manager unavailable");
+            shutdown(null);
+            return;
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            lastProblem = "Allow \"Display over other apps\" first";
+            toast(lastProblem);
+            shutdown(null);
+            return;
+        }
         try {
             if (overlay == null) addOverlay();
             if (bubble == null) addBubble();
@@ -442,7 +472,8 @@ public class OverlayService extends Service implements
     private String configLine() {
         int elo = prefs.elo();
         String style = new String[]{"arrow + rings", "arrow", "rings", "squares"}[Math.min(3, prefs.markerStyle())];
-        return "Stockfish " + (elo <= 0 ? "MAX" : elo + " elo") + "  •  " + (prefs.movetime() / 1000f) + "s  •  "
+        return "Stockfish " + (elo <= 0 ? "MAX" : elo + " elo") + "  •  "
+                + String.format(Locale.US, "%.1fs", prefs.movetime() / 1000f) + "  •  "
                 + style + "  •  " + (track == null ? "no position yet"
                 : (track.pos.side == 1 ? "white" : "black") + " to move");
     }
@@ -545,7 +576,10 @@ public class OverlayService extends Service implements
         try { main.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
         try { if (worker != null) worker.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
         if (note != null) {
-            try { Toast.makeText(getApplicationContext(), note, Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) { }
+            final String msg = note;
+            MAIN.post(() -> {
+                try { Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) { }
+            });
         }
         try { removeAllWindows(); } catch (Throwable ignored) { }
         try { purgeAllWindows(); } catch (Throwable ignored) { }
@@ -1236,7 +1270,9 @@ public class OverlayService extends Service implements
 
     private void requestHint(final boolean auto) {
         if (busy || destroyed) return;
-        if (grab == null) {
+        final ScreenGrab g = grab;
+        final Handler w = worker;
+        if (g == null || w == null) {
             setStatus("Screen reading is not active", "open the app and press RETRY");
             toast("Screen reading is not active — open the app and press RETRY");
             return;
@@ -1248,9 +1284,9 @@ public class OverlayService extends Service implements
             overlay.setCaptureClean(true);
         }
 
-        worker.post(() -> {
+        w.post(() -> {
             try {
-                hintWork(auto);
+                hintWork(g, auto);
             } catch (OutOfMemoryError oom) {
                 CrashGuard.record(this, "hint (out of memory)", oom);
                 postSafe(() -> finishBusy("Not enough memory — close some apps and retry"));
@@ -1262,58 +1298,64 @@ public class OverlayService extends Service implements
         });
     }
 
-    private void hintWork(final boolean auto) {
+    private void hintWork(final ScreenGrab g, final boolean auto) {
         try { Thread.sleep(105); } catch (InterruptedException ignored) { }
 
         Bitmap bmp = null;
-        try {
-            long freshTimeout = Math.max(2200L, grab.minIntervalMs() + 900L);
-            bmp = auto ? grab.grabFresh(freshTimeout, null) : grab.grabStable(null);
-        } catch (Throwable ignored) { }
-
-        postSafe(() -> {
-            if (overlay != null) {
-                overlay.setCaptureClean(false);
-            }
-        });
-
-        if (bmp == null) {
-            postSafe(() -> finishBusy("Could not read the screen"));
-            return;
-        }
-        Rect r = prefs.boardRect();
+        Rect r = null;
         Vision.Result res = null;
-        if (r != null) {
-            try { res = Vision.read(bmp, r); } catch (Throwable ignored) { res = null; }
-            if (res != null && res.ok) {
-                prefs.setBoardRect(r);
-            }
-        }
-        if (r == null || res == null || !res.ok) {
-            Rect det = null;
-            try { det = Vision.detect(bmp); } catch (Throwable ignored) { }
-            if (det != null) {
-                r = det;
-                try { res = Vision.read(bmp, r); } catch (Throwable t) { res = new Vision.Result(); }
-                prefs.setBoardRect(r);
-                final Rect rr = new Rect(r);
-                postSafe(() -> {
-                    if (overlay != null) {
-                        overlay.board = rr;
-                        overlay.invalidate();
-                    }
-                });
-            } else if (res == null || !res.ok) {
-                bmp.recycle();
-                postSafe(() -> {
-                    finishBusy("No chess board on screen");
-                    if (!auto) toast("Open your chess game, then tap FIT BOARD once");
-                });
+        int[] cleanSig = null;
+        try {
+            try {
+                long freshTimeout = Math.max(2400L, g.minIntervalMs() + 1100L);
+                bmp = auto ? g.grabFresh(freshTimeout, null) : g.grabStable(null);
+            } catch (Throwable ignored) { }
+
+            postSafe(() -> {
+                if (overlay != null) {
+                    overlay.setCaptureClean(false);
+                }
+            });
+
+            if (bmp == null) {
+                postSafe(() -> finishBusy("Could not read the screen"));
                 return;
             }
+            r = prefs.boardRect();
+            if (r != null) {
+                try { res = Vision.read(bmp, r); } catch (Throwable ignored) { res = null; }
+                if (res != null && res.ok) {
+                    prefs.setBoardRect(r);
+                }
+            }
+            if (r == null || res == null || !res.ok) {
+                Rect det = null;
+                try { det = Vision.detect(bmp); } catch (Throwable ignored) { }
+                if (det != null) {
+                    r = det;
+                    try { res = Vision.read(bmp, r); } catch (Throwable t) { res = new Vision.Result(); }
+                    prefs.setBoardRect(r);
+                    final Rect rr = new Rect(r);
+                    postSafe(() -> {
+                        if (overlay != null) {
+                            overlay.board = rr;
+                            overlay.invalidate();
+                        }
+                    });
+                } else if (res == null || !res.ok) {
+                    postSafe(() -> {
+                        finishBusy("No chess board on screen");
+                        if (!auto) toast("Open your chess game, then tap FIT BOARD once");
+                    });
+                    return;
+                }
+            }
+            cleanSig = (r != null && res != null && res.ok) ? computeSquareSig(bmp, r) : null;
+        } finally {
+            if (bmp != null && !bmp.isRecycled()) {
+                try { bmp.recycle(); } catch (Throwable ignored) { }
+            }
         }
-        final int[] cleanSig = (r != null && res != null && res.ok) ? computeSquareSig(bmp, r) : null;
-        bmp.recycle();
         if (res == null || !res.ok) {
             postSafe(() -> finishBusy("Could not read the board"));
             return;
@@ -2061,23 +2103,33 @@ public class OverlayService extends Service implements
 
                 postSafe(() -> busy = false);
             } catch (Throwable t) {
-                if (bmp != null) bmp.recycle();
                 CrashGuard.record(this, "auto read", t);
                 postSafe(() -> busy = false);
+            } finally {
+                if (bmp != null && !bmp.isRecycled()) {
+                    try { bmp.recycle(); } catch (Throwable ignored) { }
+                }
             }
         });
     }
 
     // ==================================================================== static API
 
-    public static boolean isRunning() { return INSTANCE != null && !INSTANCE.destroyed; }
+    public static boolean isRunning() {
+        OverlayService s = INSTANCE;
+        return s != null && !s.destroyed;
+    }
 
     public static boolean hasCapture() {
-        return isRunning() && (INSTANCE.grab != null || INSTANCE.startingCapture);
+        OverlayService s = INSTANCE;
+        return s != null && !s.destroyed && (s.grab != null || s.startingCapture);
     }
 
     public static int framesSeen() {
-        return !isRunning() || INSTANCE.grab == null ? 0 : INSTANCE.grab.frameCount();
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return 0;
+        ScreenGrab g = s.grab;
+        return g == null ? 0 : g.frameCount();
     }
 
     /** STOP from the app, the notification or the ♞ button: everything the app draws goes away immediately. */
@@ -2110,24 +2162,32 @@ public class OverlayService extends Service implements
     public static void selfTest() {
         final OverlayService s = INSTANCE;
         if (s == null || s.destroyed) { lastTest = "panel is not running - press START PANEL first"; return; }
-        if (s.grab == null) { lastTest = "screen reading was never started - enable Accessibility and press START PANEL"; return; }
+        final ScreenGrab g = s.grab;
+        final Handler w = s.worker;
+        if (g == null || w == null) { lastTest = "screen reading was never started - enable Accessibility and press START PANEL"; return; }
         lastTest = "testing... (one picture)";
-        s.worker.post(() -> {
+        w.post(() -> {
             String r;
+            Bitmap b = null;
             try {
-                long t0 = System.currentTimeMillis();
-                long timeout = Math.max(3500L, s.grab.minIntervalMs() + 1200L);
-                Bitmap b = s.grab.grabFresh(timeout, null);
+                long t0 = SystemClock.elapsedRealtime();
+                long timeout = Math.max(3500L, g.minIntervalMs() + 1400L);
+                b = g.grabFresh(timeout, null);
                 if (b == null) {
-                    r = "FAILED: no picture after " + (timeout / 1000.0) + " s"
-                            + (s.grab.lastError().isEmpty() ? "" : " (" + s.grab.lastError() + ")");
+                    r = "FAILED: no picture after " + String.format(Locale.US, "%.1f", timeout / 1000.0) + " s"
+                            + (g.lastError().isEmpty() ? "" : " (" + g.lastError() + ")");
                 } else {
                     r = "OK: " + b.getWidth() + "x" + b.getHeight() + " picture in "
-                            + (System.currentTimeMillis() - t0) + " ms, " + s.grab.frameCount() + " total"
-                            + (s.grab.lastFrameLookedBlank() ? " - but it looks blank/protected" : "");
-                    b.recycle();
+                            + (SystemClock.elapsedRealtime() - t0) + " ms, " + g.frameCount() + " total"
+                            + (g.lastFrameLookedBlank() ? " - but it looks blank/protected" : "");
                 }
-            } catch (Throwable t) { r = "FAILED: " + describe(t); }
+            } catch (Throwable t) {
+                r = "FAILED: " + describe(t);
+            } finally {
+                if (b != null && !b.isRecycled()) {
+                    try { b.recycle(); } catch (Throwable ignored) { }
+                }
+            }
             final String fr = r;
             s.postSafe(() -> { lastTest = fr; s.setStatus("Screen test " + fr, null); });
         });
@@ -2145,10 +2205,10 @@ public class OverlayService extends Service implements
      */
     public static void cleanStrays(Context ctx) {
         if (isRunning() || isStarting()) {
-            if (isRunning()) {
+            final OverlayService s = INSTANCE;
+            if (s != null && !s.destroyed) {
                 MAIN.post(() -> {
-                    OverlayService s = INSTANCE;
-                    if (s != null && !s.destroyed) {
+                    if (!s.destroyed) {
                         s.hidePanel();
                         s.hideCalibration();
                         s.hideEditor();
@@ -2161,16 +2221,17 @@ public class OverlayService extends Service implements
     }
 
     public static void settingsChanged() {
-        if (INSTANCE == null || INSTANCE.destroyed) return;
-        INSTANCE.postSafe(INSTANCE::applySettingsNow);
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.postSafe(s::applySettingsNow);
     }
 
     /** Restarts screenshot capture using the active AccessibilityService connection. */
     public static void retryCapture() {
-        if (INSTANCE == null || INSTANCE.destroyed) return;
-        INSTANCE.main.post(() -> {
-            OverlayService s = INSTANCE;
-            if (s == null || s.destroyed) return;
+        final OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.main.post(() -> {
+            if (s.destroyed || INSTANCE != s) return;
             s.releaseCaptureOnly();
             s.lastProblem = "";
             s.startScreenCapture();
@@ -2179,7 +2240,7 @@ public class OverlayService extends Service implements
 
     /** Called by ScreenCaptureService when Android binds the accessibility service. */
     public static void onAccessibilityConnected() {
-        OverlayService s = INSTANCE;
+        final OverlayService s = INSTANCE;
         if (s == null || s.destroyed) return;
         s.postSafe(() -> {
             if (s.grab == null && !s.startingCapture) {
@@ -2192,7 +2253,7 @@ public class OverlayService extends Service implements
 
     /** Called by ScreenCaptureService when Android unbinds or destroys the accessibility service. */
     public static void onAccessibilityDisconnected() {
-        OverlayService s = INSTANCE;
+        final OverlayService s = INSTANCE;
         if (s == null || s.destroyed) return;
         s.main.post(() -> {
             if (s.destroyed || INSTANCE != s) return;
@@ -2203,50 +2264,62 @@ public class OverlayService extends Service implements
     }
 
     public static void requestHintNow() {
-        if (INSTANCE == null || INSTANCE.destroyed) return;
-        INSTANCE.postSafe(() -> INSTANCE.requestHint(false));
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.postSafe(() -> s.requestHint(false));
     }
 
     public static void requestCalibration() {
-        if (INSTANCE == null || INSTANCE.destroyed) return;
-        INSTANCE.postSafe(() -> INSTANCE.showCalibration(INSTANCE.prefs.boardRect()));
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.postSafe(() -> s.showCalibration(s.prefs.boardRect()));
     }
 
     public static void requestAutoDetect() {
-        if (INSTANCE == null || INSTANCE.destroyed) return;
-        INSTANCE.postSafe(() -> INSTANCE.autoDetectBoard(false));
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.postSafe(() -> s.autoDetectBoard(false));
     }
 
     public static void requestEditor() {
-        if (INSTANCE == null || INSTANCE.destroyed) return;
-        INSTANCE.postSafe(INSTANCE::showEditor);
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.postSafe(s::showEditor);
     }
 
     public static void newGame() {
-        if (INSTANCE == null || INSTANCE.destroyed) return;
-        INSTANCE.postSafe(INSTANCE::onNewGame);
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.postSafe(s::onNewGame);
     }
 
     public static String currentFen() {
-        return !isRunning() || INSTANCE.track == null ? null : INSTANCE.track.pos.fen();
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return null;
+        Track t = s.track;
+        return t == null ? null : t.pos.fen();
     }
 
     public static String diagnostics() {
-        return !isRunning() ? "panel not running" : diagnosticsText(INSTANCE);
+        OverlayService s = INSTANCE;
+        return (s == null || s.destroyed) ? "panel not running" : diagnosticsText(s);
     }
 
     public static String currentInfo() {
-        if (!isRunning()) return "Panel is not running.";
         OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return "Panel is not running.";
+        Rect r = s.prefs != null ? s.prefs.boardRect() : null;
+        Track t = s.track;
         return "Screen capture: " + (s.grab != null ? "yes" : "no") + "\n"
                 + "Engine: " + (s.engine != null && s.engine.isAlive() ? "ready" : "starting") + "\n"
-                + "Board frame: " + (s.prefs.boardRect() == null ? "not set" : s.prefs.boardRect().toShortString()) + "\n"
-                + "Position: " + (s.track == null ? "not tracked" : s.track.pos.fen());
+                + "Board frame: " + (r == null ? "not set" : r.toShortString()) + "\n"
+                + "Position: " + (t == null ? "not tracked" : t.pos.fen());
     }
 
     public static void applyFen(String fen) {
-        if (INSTANCE == null || INSTANCE.destroyed) return;
-        INSTANCE.postSafe(() -> INSTANCE.doApplyFen(fen));
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed || fen == null) return;
+        s.postSafe(() -> s.doApplyFen(fen));
     }
 
     private void doApplyFen(String fen) {

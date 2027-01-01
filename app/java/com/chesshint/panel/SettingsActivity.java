@@ -1,11 +1,13 @@
 package com.chesshint.panel;
 
 import android.app.Activity;
+import android.graphics.Insets;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -42,8 +44,16 @@ public class SettingsActivity extends Activity {
         sv.setBackgroundColor(Ui.BG);
 
         LinearLayout root = Ui.column(this);
-        int pad = Ui.dp(this, 14);
-        root.setPadding(pad, Ui.dp(this, 6), pad, Ui.dp(this, 24));
+        final int pad = Ui.dp(this, 14);
+        final int baseTop = Ui.dp(this, 8);
+        final int baseBot = Ui.dp(this, 24);
+        root.setPadding(pad, baseTop, pad, baseBot);
+        sv.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            root.setPadding(pad + sys.left, baseTop + sys.top, pad + sys.right, baseBot + sys.bottom);
+            return insets;
+        });
         sv.addView(root);
 
         // -------------------------------------------------- slim top bar

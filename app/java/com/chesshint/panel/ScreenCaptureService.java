@@ -16,7 +16,8 @@ import java.util.concurrent.Executor;
  * Minimal AccessibilityService used solely for AccessibilityService.takeScreenshot() (Android 11+).
  *
  * Unlike MediaProjection, takeScreenshot() does not acquire an exclusive screen-capture session
- * and therefore runs alongside screen recorders (such as XRecorder) on Android 15 without conflict.
+ * and therefore runs alongside screen recorders (such as XRecorder) and clean single-app recording
+ * or TikTok Live streaming on Android 15 without conflict.
  * No UI events, window contents, or keystrokes are read or stored.
  */
 public class ScreenCaptureService extends AccessibilityService {
@@ -93,12 +94,18 @@ public class ScreenCaptureService extends AccessibilityService {
         return false;
     }
 
-    /** Takes a screenshot of the default display on Android 11+ (API 30+). */
+    /** Takes a screenshot of the default display on Android 11+ (API 30+) with full null/exception safety. */
     public void captureScreen(Executor executor, TakeScreenshotCallback callback) {
-        if (Build.VERSION.SDK_INT < 30) {
-            callback.onFailure(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR);
+        if (callback == null) return;
+        if (executor == null || Build.VERSION.SDK_INT < 30) {
+            try { callback.onFailure(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR); } catch (Throwable ignored) { }
             return;
         }
-        takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback);
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback);
+        } catch (Throwable t) {
+            CrashGuard.record(this, "takeScreenshot", t);
+            try { callback.onFailure(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR); } catch (Throwable ignored) { }
+        }
     }
 }

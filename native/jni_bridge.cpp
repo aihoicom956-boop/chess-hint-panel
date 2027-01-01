@@ -15,6 +15,7 @@
  */
 #include <jni.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -41,10 +42,10 @@ namespace PSQT { void init(); }
 #define LOGI(...) do { std::fprintf(stdout, __VA_ARGS__); std::fprintf(stdout, "\n"); std::fflush(stdout); } while (0)
 #endif
 
-static JavaVM*   g_vm = nullptr;
-static jobject   g_obj = nullptr;
-static jmethodID g_midLine = nullptr;
-static bool      g_started = false;
+static JavaVM*           g_vm = nullptr;
+static jobject           g_obj = nullptr;
+static jmethodID         g_midLine = nullptr;
+static std::atomic<bool> g_started{false};
 
 // ----------------------------------------------------------------- input buffer
 
@@ -134,7 +135,7 @@ static void engineMain() {
     UCI::loop(1, nullptr);      // reads commands from std::cin (our queue)
 
     Threads.set(0);
-    g_started = false;
+    g_started.store(false);
     if (g_vm) g_vm->DetachCurrentThread();
     LOGI("stockfish: uci loop finished");
 }
@@ -154,9 +155,12 @@ Java_com_chesshint_panel_UciEngine_nativeInit(JNIEnv* env, jobject thiz) {
     }
     g_obj = env->NewGlobalRef(thiz);
     jclass cls = env->GetObjectClass(thiz);
-    g_midLine = env->GetMethodID(cls, "onEngineLine", "(Ljava/lang/String;)V");
-    if (g_started) return;
-    g_started = true;
+    if (cls) {
+        g_midLine = env->GetMethodID(cls, "onEngineLine", "(Ljava/lang/String;)V");
+        env->DeleteLocalRef(cls);
+    }
+    bool expected = false;
+    if (!g_started.compare_exchange_strong(expected, true)) return;
     std::thread t(engineMain);
     t.detach();
 }

@@ -10,7 +10,8 @@ public class Prefs {
     private final SharedPreferences sp;
 
     public Prefs(Context c) {
-        sp = c.getApplicationContext().getSharedPreferences(NAME, Context.MODE_PRIVATE);
+        Context app = c.getApplicationContext();
+        sp = (app != null ? app : c).getSharedPreferences(NAME, Context.MODE_PRIVATE);
     }
 
     public SharedPreferences raw() { return sp; }
@@ -26,6 +27,7 @@ public class Prefs {
     }
 
     public void setBoardRect(Rect r) {
+        if (r == null) { clearBoardRect(); return; }
         sp.edit().putInt("bx_v4", r.left).putInt("by_v4", r.top).putInt("bs_v4", r.width()).apply();
     }
 

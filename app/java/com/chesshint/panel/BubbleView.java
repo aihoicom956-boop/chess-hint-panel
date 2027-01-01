@@ -33,7 +33,7 @@ public class BubbleView extends View {
     private boolean closeButton;
     private final Runnable longPress = () -> {
         longFired = true;
-        listener.onBubbleLongPress();
+        if (listener != null) listener.onBubbleLongPress();
     };
 
     public BubbleView(Context c, Listener l) {
@@ -43,6 +43,12 @@ public class BubbleView extends View {
         t.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         t.setTextAlign(Paint.Align.CENTER);
         setClickable(true);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        removeCallbacks(longPress);
+        super.onDetachedFromWindow();
     }
 
     private float scaleFactor = 1f;

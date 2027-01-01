@@ -9,6 +9,7 @@ import android.graphics.Point;
 import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.WindowManager;
@@ -20,19 +21,23 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Grabs frames of the phone screen via {@link ScreenCaptureService} (AccessibilityService.takeScreenshot(),
- * Android 11+ / API 30+).
+ * Android 11–15 / API 30–35).
  *
- * Unlike MediaProjection, takeScreenshot() does not conflict with screen recorders such as XRecorder
- * on Android 15. It handles:
- *  1) Safe HardwareBuffer -> software ARGB_8888 Bitmap conversion (always closing HardwareBuffer
- *     and recycling the temporary hardware-backed wrapper bitmap).
- *  2) Adaptive rate-limit pacing for ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT across Android 11–15
- *     (AOSP limits calls to ~1000 ms on API 30–32 and ~333 ms on API 33+; OEM skins may vary).
- *  3) Caching the last decoded Bitmap for diagnostics and read-only lookups.
+ * Safety guarantees:
+ *  1) Strict monotonic cooldown (SystemClock.elapsedRealtime()) defaulting to 1050 ms across all
+ *     Android versions (~1 call/sec AOSP/OEM limit), with adaptive backoff up to 2000 ms on
+ *     ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT so Auto hints never thrash or crash.
+ *  2) Leak-free HardwareBuffer -> software ARGB_8888 Bitmap conversion: always recycles the
+ *     temporary hardware wrapper bitmap and closes HardwareBuffer in finally.
+ *  3) Cancellation-safe late callbacks: if a request times out or release() runs while the OS
+ *     callback is still in flight, the late Bitmap is recycled immediately instead of leaking.
+ *  4) Explicit boolean blank-frame detection (avoids timestamp tie/race bugs).
  */
 public class ScreenGrab {
 
     private static final int ERROR_SECURE_WINDOW = 6; // AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW (API 34+)
+    private static final long DEFAULT_MIN_INTERVAL_MS = 1050L;
+    private static final long MAX_MIN_INTERVAL_MS = 2000L;
 
     private final Context ctx;
     private final ExecutorService captureExec;
@@ -45,14 +50,15 @@ public class ScreenGrab {
     private volatile boolean dead = false;
     private volatile String lastError = "";
     private volatile int frames = 0;
-    private volatile long lastFrameAt = 0;
-    private volatile long lastBlackAt = 0;
-    private volatile long lastAttemptAt = 0;
-    private volatile long minIntervalMs;
+    private volatile long lastFrameAtElapsed = 0;
+    private volatile boolean lastFrameBlank = false;
+    private volatile long lastAttemptAtElapsed = 0;
+    private volatile long minIntervalMs = DEFAULT_MIN_INTERVAL_MS;
+    private volatile int rateLimitHits = 0;
 
     public ScreenGrab(Context ctx) {
-        this.ctx = ctx.getApplicationContext();
-        this.minIntervalMs = Build.VERSION.SDK_INT >= 33 ? 400L : 1050L;
+        Context app = ctx != null ? ctx.getApplicationContext() : null;
+        this.ctx = app != null ? app : ctx;
         this.captureExec = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "chesshint-shots");
             t.setDaemon(true);
@@ -71,7 +77,7 @@ public class ScreenGrab {
             return false;
         }
         lastError = "";
-        CrashGuard.step(ctx, "ScreenGrab init OK (AccessibilityService.takeScreenshot, interval=" + minIntervalMs + "ms)");
+        CrashGuard.step(ctx, "ScreenGrab init OK (takeScreenshot, cooldown=" + minIntervalMs + "ms)");
         return true;
     }
 
@@ -80,20 +86,25 @@ public class ScreenGrab {
         return minIntervalMs;
     }
 
-    /** Recommended polling interval for Auto Mode so background reads avoid rate-limit errors. */
+    /** Recommended polling interval for Auto Mode so background reads stay below the ~1/sec limit. */
     public long recommendedPollMs() {
-        return Math.max(450L, minIntervalMs + 60L);
+        return Math.max(1100L, minIntervalMs + 80L);
     }
 
-    /** ms since the last frame arrived, or -1 if none yet */
+    /** Number of times Android returned ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT in this session. */
+    public int rateLimitHits() {
+        return rateLimitHits;
+    }
+
+    /** ms since the last frame arrived (monotonic clock), or -1 if none yet */
     public long msSinceLastFrame() {
-        long t = lastFrameAt;
-        return t == 0 ? -1 : System.currentTimeMillis() - t;
+        long t = lastFrameAtElapsed;
+        return t == 0 ? -1 : Math.max(0L, SystemClock.elapsedRealtime() - t);
     }
 
     /** true when the most recent screenshot was flat/blank or rejected as FLAG_SECURE */
     public boolean lastFrameLookedBlank() {
-        return lastBlackAt != 0 && lastBlackAt >= lastFrameAt;
+        return lastFrameBlank;
     }
 
     public String lastError() { return lastError; }
@@ -103,13 +114,15 @@ public class ScreenGrab {
     /** No-op retained for compatibility with display orientation changes (takeScreenshot queries live display). */
     public void refresh() { }
 
-    private void checkBlank(Bitmap b) {
+    private static boolean isBlank(Bitmap b) {
+        if (b == null || b.isRecycled() || b.getWidth() <= 0 || b.getHeight() <= 0) return true;
         try {
             int n = 12, sum = 0, sumSq = 0, count = 0, min = 255, max = 0;
+            int w = b.getWidth(), h = b.getHeight();
             for (int y = 0; y < n; y++) {
                 for (int x = 0; x < n; x++) {
-                    int px = Math.min(b.getWidth() - 1, (x + 1) * b.getWidth() / (n + 1));
-                    int py = Math.min(b.getHeight() - 1, (y + 1) * b.getHeight() / (n + 1));
+                    int px = Math.min(w - 1, (x + 1) * w / (n + 1));
+                    int py = Math.min(h - 1, (y + 1) * h / (n + 1));
                     int c = b.getPixel(px, py);
                     int lum = (((c >> 16) & 255) * 30 + ((c >> 8) & 255) * 59 + (c & 255) * 11) / 100;
                     sum += lum;
@@ -119,30 +132,38 @@ public class ScreenGrab {
                     if (lum > max) max = lum;
                 }
             }
+            if (count == 0) return true;
             double mean = sum / (double) count;
             double var = sumSq / (double) count - mean * mean;
-            if (max - min < 10 && var < 12) lastBlackAt = System.currentTimeMillis();
-        } catch (Throwable ignored) { }
+            return (max - min < 10) && (var < 12);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     @SuppressWarnings("deprecation")
     private Point realSize() {
         Point p = new Point();
+        if (ctx == null) return p;
         try {
             WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
-            if (Build.VERSION.SDK_INT >= 30) {
-                Rect b = wm.getMaximumWindowMetrics().getBounds();
-                p.set(b.width(), b.height());
-            } else {
-                Display d = wm.getDefaultDisplay();
-                DisplayMetrics dm = new DisplayMetrics();
-                d.getRealMetrics(dm);
-                p.set(dm.widthPixels, dm.heightPixels);
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    Rect b = wm.getMaximumWindowMetrics().getBounds();
+                    p.set(b.width(), b.height());
+                } else {
+                    Display d = wm.getDefaultDisplay();
+                    DisplayMetrics dm = new DisplayMetrics();
+                    d.getRealMetrics(dm);
+                    p.set(dm.widthPixels, dm.heightPixels);
+                }
             }
         } catch (Throwable ignored) { }
         if (p.x <= 0 || p.y <= 0) {
-            DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
-            p.set(dm.widthPixels, dm.heightPixels);
+            try {
+                DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+                p.set(dm.widthPixels, dm.heightPixels);
+            } catch (Throwable ignored) { }
         }
         return p;
     }
@@ -190,13 +211,13 @@ public class ScreenGrab {
 
     /**
      * Takes a genuinely fresh screenshot using AccessibilityService.takeScreenshot().
-     * Serializes requests, honors the adaptive OS rate-limit interval, and retries briefly on
-     * ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT. Returns a software ARGB_8888 Bitmap owned by
-     * the caller, or null on failure/timeout.
+     * Serializes requests, honors the adaptive OS rate-limit interval (~1050ms+), and retries
+     * gracefully on ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT. Returns a software ARGB_8888 Bitmap
+     * owned by the caller (caller must recycle), or null on failure/timeout.
      */
     public Bitmap grabFresh(long ms, Runnable unusedNudge) {
         if (dead) return null;
-        long deadline = System.currentTimeMillis() + Math.max(400L, ms);
+        long deadline = SystemClock.elapsedRealtime() + Math.max(400L, ms);
 
         synchronized (captureLock) {
             while (!dead) {
@@ -206,26 +227,30 @@ public class ScreenGrab {
                     return null;
                 }
 
-                long now = System.currentTimeMillis();
-                long waitCooldown = (lastAttemptAt + minIntervalMs) - now;
-                if (waitCooldown > 0) {
-                    if (now + waitCooldown >= deadline) {
-                        lastError = "screenshot cooldown exceeded timeout";
-                        return null;
+                long now = SystemClock.elapsedRealtime();
+                long lastAt = lastAttemptAtElapsed;
+                if (lastAt > 0) {
+                    long waitCooldown = (lastAt + minIntervalMs) - now;
+                    if (waitCooldown > 0) {
+                        if (now + waitCooldown >= deadline) {
+                            lastError = "waiting for screenshot cooldown";
+                            return null;
+                        }
+                        try {
+                            Thread.sleep(Math.min(waitCooldown, 400L));
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            return null;
+                        }
+                        continue;
                     }
-                    try {
-                        Thread.sleep(Math.min(waitCooldown, 500L));
-                    } catch (InterruptedException ignored) {
-                        return null;
-                    }
-                    continue;
                 }
 
-                long remaining = deadline - System.currentTimeMillis();
+                long remaining = deadline - SystemClock.elapsedRealtime();
                 if (remaining <= 0) return null;
 
                 final CaptureResult outcome = new CaptureResult();
-                lastAttemptAt = System.currentTimeMillis();
+                lastAttemptAtElapsed = SystemClock.elapsedRealtime();
 
                 try {
                     svc.captureScreen(captureExec, new ScreenshotCallback(outcome, realSize()));
@@ -235,40 +260,49 @@ public class ScreenGrab {
                     return null;
                 }
 
+                boolean signaled;
                 try {
-                    long awaitMs = Math.max(400L, Math.min(remaining, 3000L));
-                    if (!outcome.latch.await(awaitMs, TimeUnit.MILLISECONDS)) {
-                        lastError = "screenshot timed out";
-                        return null;
-                    }
+                    long awaitMs = Math.max(400L, Math.min(remaining, 3500L));
+                    signaled = outcome.latch.await(awaitMs, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException ignored) {
+                    outcome.cancelAndRecycle();
+                    Thread.currentThread().interrupt();
                     return null;
                 }
+
+                if (!signaled) {
+                    // Mark cancelled so a late onSuccess() immediately recycles its Bitmap instead of leaking.
+                    outcome.cancelAndRecycle();
+                    lastError = "screenshot timed out";
+                    return null;
+                }
+
+                // Refresh completion timestamp so cooldown always respects when the OS finished too.
+                lastAttemptAtElapsed = SystemClock.elapsedRealtime();
 
                 if (dead) {
-                    if (outcome.bitmap != null) {
-                        try { outcome.bitmap.recycle(); } catch (Throwable ignored) { }
-                    }
+                    outcome.cancelAndRecycle();
                     return null;
                 }
 
-                if (outcome.bitmap != null) {
-                    Bitmap fresh = outcome.bitmap;
-                    frames++;
-                    checkBlank(fresh);
+                Bitmap fresh = outcome.takeBitmap();
+                if (fresh != null) {
+                    boolean blank = isBlank(fresh);
                     Bitmap callerCopy = null;
                     synchronized (lock) {
                         if (dead) {
                             try { fresh.recycle(); } catch (Throwable ignored) { }
                             return null;
                         }
+                        frames++;
+                        lastFrameBlank = blank;
+                        lastFrameAtElapsed = SystemClock.elapsedRealtime();
+                        frameSeq++;
+                        lastError = "";
                         if (lastBitmap != null && lastBitmap != fresh) {
                             try { lastBitmap.recycle(); } catch (Throwable ignored) { }
                         }
                         lastBitmap = fresh;
-                        lastFrameAt = System.currentTimeMillis();
-                        frameSeq++;
-                        lastError = "";
                         try {
                             callerCopy = lastBitmap.copy(Bitmap.Config.ARGB_8888, false);
                         } catch (Throwable t) {
@@ -281,14 +315,21 @@ public class ScreenGrab {
 
                 lastError = outcome.error == null ? "screenshot failed" : outcome.error;
                 if (outcome.errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-                    // Adaptively raise minimum interval so subsequent polls stop hitting OEM rate limits.
-                    minIntervalMs = Math.min(1500L, minIntervalMs + 150L);
-                    if (System.currentTimeMillis() + 260L < deadline) {
-                        try { Thread.sleep(260L); } catch (InterruptedException ignored) { return null; }
+                    rateLimitHits++;
+                    minIntervalMs = Math.min(MAX_MIN_INTERVAL_MS, minIntervalMs + 200L);
+                    long backoff = Math.min(500L, Math.max(250L, minIntervalMs / 2));
+                    if (SystemClock.elapsedRealtime() + backoff < deadline) {
+                        try {
+                            Thread.sleep(backoff);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            return null;
+                        }
                         continue;
                     }
                 } else if (outcome.errorCode == ERROR_SECURE_WINDOW) {
-                    lastBlackAt = System.currentTimeMillis();
+                    lastFrameBlank = true;
+                    lastFrameAtElapsed = SystemClock.elapsedRealtime();
                 }
                 return null;
             }
@@ -296,57 +337,17 @@ public class ScreenGrab {
         return null;
     }
 
-    /** Grab a stable fresh frame (confirms settling on API 33+ where fast repeat captures are allowed). */
+    /**
+     * Grabs a fresh frame. Since Android's takeScreenshot() is throttled to ~1 call/sec,
+     * returns immediately after the single fresh capture rather than blocking an extra second.
+     */
     public Bitmap grabStable() {
         return grabStable(null);
     }
 
     public Bitmap grabStable(Runnable unusedNudge) {
-        long timeout = Math.max(2200L, minIntervalMs + 900L);
-        Bitmap prev = grabFresh(timeout, null);
-        if (prev == null) return null;
-        // On Android 11–12 (~1050ms OS rate limit), avoid adding a full extra second of latency per manual tap.
-        if (minIntervalMs > 700L) return prev;
-
-        int[] prevSmall = thumb(prev, 24);
-        for (int i = 0; i < 2; i++) {
-            Bitmap next = grabFresh(minIntervalMs + 700L, null);
-            if (next == null) return prev;
-            int[] small = thumb(next, 24);
-            if (sameThumb(prevSmall, small)) {
-                prev.recycle();
-                return next;
-            }
-            prev.recycle();
-            prev = next;
-            prevSmall = small;
-        }
-        return prev;
-    }
-
-    private static int[] thumb(Bitmap b, int n) {
-        int[] out = new int[n * n];
-        float sx = b.getWidth() / (float) n, sy = b.getHeight() / (float) n;
-        for (int y = 0; y < n; y++) {
-            for (int x = 0; x < n; x++) {
-                int px = Math.min(b.getWidth() - 1, (int) ((x + 0.5f) * sx));
-                int py = Math.min(b.getHeight() - 1, (int) ((y + 0.5f) * sy));
-                out[y * n + x] = b.getPixel(px, py);
-            }
-        }
-        return out;
-    }
-
-    private static boolean sameThumb(int[] a, int[] b) {
-        int diff = 0;
-        for (int i = 0; i < a.length; i++) {
-            int ca = a[i], cb = b[i];
-            int d = Math.abs(((ca >> 16) & 255) - ((cb >> 16) & 255))
-                    + Math.abs(((ca >> 8) & 255) - ((cb >> 8) & 255))
-                    + Math.abs((ca & 255) - (cb & 255));
-            if (d > 26) diff++;
-        }
-        return diff <= 1;
+        long timeout = Math.max(2400L, minIntervalMs + 1100L);
+        return grabFresh(timeout, null);
     }
 
     public void release() {
@@ -363,9 +364,34 @@ public class ScreenGrab {
 
     private static final class CaptureResult {
         final CountDownLatch latch = new CountDownLatch(1);
-        Bitmap bitmap;
-        int errorCode;
-        String error;
+        private Bitmap bitmap;
+        private boolean cancelled;
+        volatile int errorCode;
+        volatile String error;
+
+        synchronized void setBitmap(Bitmap b) {
+            if (cancelled) {
+                if (b != null) {
+                    try { b.recycle(); } catch (Throwable ignored) { }
+                }
+                return;
+            }
+            bitmap = b;
+        }
+
+        synchronized Bitmap takeBitmap() {
+            Bitmap b = bitmap;
+            bitmap = null;
+            return b;
+        }
+
+        synchronized void cancelAndRecycle() {
+            cancelled = true;
+            if (bitmap != null) {
+                try { bitmap.recycle(); } catch (Throwable ignored) { }
+                bitmap = null;
+            }
+        }
     }
 
     private static final class ScreenshotCallback implements AccessibilityService.TakeScreenshotCallback {
@@ -381,9 +407,13 @@ public class ScreenGrab {
         public void onSuccess(AccessibilityService.ScreenshotResult result) {
             Bitmap decoded = null;
             try {
+                if (result == null) {
+                    outcome.error = "empty screenshot result";
+                    return;
+                }
                 HardwareBuffer hb = result.getHardwareBuffer();
                 ColorSpace cs = result.getColorSpace();
-                if (hb == null) {
+                if (hb == null || (Build.VERSION.SDK_INT >= 29 && hb.isClosed())) {
                     outcome.error = "empty screenshot buffer";
                     return;
                 }
@@ -420,7 +450,8 @@ public class ScreenGrab {
                         }
                     } catch (Throwable ignored) { }
                 }
-                outcome.bitmap = decoded;
+                outcome.setBitmap(decoded);
+                decoded = null; // ownership transferred to outcome
             } catch (Throwable t) {
                 if (decoded != null) {
                     try { decoded.recycle(); } catch (Throwable ignored) { }

@@ -22,17 +22,39 @@ public class MediaConsentActivity extends Activity {
     private int mode = CleanMediaService.MODE_RECORD;
 
     public static void launch(Context ctx, int mode) {
-        Intent i = new Intent(ctx, MediaConsentActivity.class);
-        i.putExtra(EXTRA_MODE, mode);
-        if (!(ctx instanceof Activity)) {
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (ctx == null) return;
+        if (CleanMediaService.isActive()) {
+            Toast.makeText(ctx.getApplicationContext(),
+                    CleanMediaService.isStreaming()
+                            ? "TikTok Live is already running"
+                            : "Clean recording is already running",
+                    Toast.LENGTH_SHORT).show();
+            return;
         }
-        ctx.startActivity(i);
+        try {
+            Intent i = new Intent(ctx, MediaConsentActivity.class);
+            i.putExtra(EXTRA_MODE, mode);
+            if (!(ctx instanceof Activity)) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            ctx.startActivity(i);
+        } catch (Throwable t) {
+            CrashGuard.record(ctx, "MediaConsentActivity.launch", t);
+            Toast.makeText(ctx.getApplicationContext(),
+                    "Could not open app picker: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        CrashGuard.install(this);
+
+        if (CleanMediaService.isActive()) {
+            finish();
+            return;
+        }
+
         mode = getIntent() != null
                 ? getIntent().getIntExtra(EXTRA_MODE, CleanMediaService.MODE_RECORD)
                 : CleanMediaService.MODE_RECORD;
@@ -76,7 +98,12 @@ public class MediaConsentActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_MEDIA_PROJECTION && resultCode == RESULT_OK && data != null) {
-            CleanMediaService.startWithProjection(this, mode, resultCode, data);
+            try {
+                CleanMediaService.startWithProjection(this, mode, resultCode, data);
+            } catch (Throwable t) {
+                CrashGuard.record(this, "MediaConsentActivity startWithProjection", t);
+                Toast.makeText(this, "Could not start clean capture: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+            }
         } else {
             Toast.makeText(this,
                     mode == CleanMediaService.MODE_LIVE ? "TikTok Live cancelled" : "Clean recording cancelled",

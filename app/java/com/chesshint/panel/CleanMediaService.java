@@ -24,6 +24,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.util.DisplayMetrics;
 import android.view.Display;
@@ -38,12 +39,16 @@ import java.util.Locale;
 /**
  * Dedicated MediaProjection foreground service (type=mediaProjection) for:
  *  - MODE_RECORD: Clean 1080p 60fps MP4 recording saved to Movies/ChessHintPanel via MediaStore.
- *  - MODE_LIVE:   Clean H.264 + silent AAC RTMP/RTMPS broadcast for TikTok Live.
+ *  - MODE_LIVE:   Clean H.264 + silent AAC RTMP/RTMPS broadcast for TikTok Live (with auto-reconnect).
  *
- * Kept completely separate from OverlayService and ScreenCaptureService (AccessibilityService)
- * so Android 15 board reading via takeScreenshot() never conflicts with recording or streaming.
- * When the user selects "A single app" in the Android 14/15 picker, all overlays and floating
- * controls are automatically excluded from the output video/stream.
+ * Hardened for Android 14/15 (SDK 35):
+ *  - Fails cleanly if startForeground(FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) is refused.
+ *  - Registers MediaProjection.Callback BEFORE createVirtualDisplay() and reuses the single
+ *    VirtualDisplay (resize + setSurface) across fallback profiles so Android 14/15 never throws
+ *    SecurityException for creating two VirtualDisplays on one projection token.
+ *  - Attaches MediaRecorder OnErrorListener/OnInfoListener, uses API 31+ MediaRecorder(Context),
+ *    closes ParcelFileDescriptor before clearing IS_PENDING for clean scoped storage flushing.
+ *  - Uses monotonic SystemClock.elapsedRealtime() for elapsed timers and guards against double-stop.
  */
 public class CleanMediaService extends Service {
 
@@ -64,9 +69,11 @@ public class CleanMediaService extends Service {
         void onMediaStateChanged();
     }
 
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
     private static volatile CleanMediaService INSTANCE;
     private static volatile int activeMode = MODE_NONE;
-    private static volatile long startedAtMs = 0;
+    private static volatile long startedAtElapsed = 0;
     private static volatile String statusText = "";
     private static volatile String lastError = "";
     private static volatile int lastErrorMode = MODE_NONE;
@@ -76,7 +83,6 @@ public class CleanMediaService extends Service {
     private static volatile int pendingCode = 0;
     private static volatile Intent pendingData = null;
 
-    private final Handler main = new Handler(Looper.getMainLooper());
     private MediaProjection projection;
     private MediaProjection.Callback projCallback;
     private VirtualDisplay virtualDisplay;
@@ -91,6 +97,7 @@ public class CleanMediaService extends Service {
     private CleanStreamEncoder streamEncoder;
     private int currentRequestedMode = MODE_NONE;
     private boolean destroyed;
+    private boolean finishing;
 
     public static void setStateListener(StateListener l) {
         stateListener = l;
@@ -108,12 +115,17 @@ public class CleanMediaService extends Service {
         return activeMode == MODE_LIVE && connecting;
     }
 
+    public static boolean isActive() {
+        return activeMode != MODE_NONE;
+    }
+
     public static int activeMode() {
         return activeMode;
     }
 
     public static long elapsedMs() {
-        return startedAtMs == 0 ? 0 : Math.max(0, System.currentTimeMillis() - startedAtMs);
+        long s = startedAtElapsed;
+        return s == 0 ? 0 : Math.max(0, SystemClock.elapsedRealtime() - s);
     }
 
     public static String statusText() {
@@ -129,6 +141,7 @@ public class CleanMediaService extends Service {
     }
 
     public static void startWithProjection(Context ctx, int mode, int code, Intent data) {
+        if (ctx == null || data == null) return;
         pendingCode = code;
         pendingData = new Intent(data);
         Intent i = new Intent(ctx, CleanMediaService.class);
@@ -143,26 +156,29 @@ public class CleanMediaService extends Service {
     public static void stop(Context ctx) {
         CleanMediaService s = INSTANCE;
         if (s != null) {
-            s.main.post(s::stopAndFinish);
+            MAIN.post(s::stopAndFinish);
+        } else if (ctx != null) {
+            try { ctx.stopService(new Intent(ctx, CleanMediaService.class)); } catch (Throwable ignored) { }
         }
-        try {
-            ctx.stopService(new Intent(ctx, CleanMediaService.class));
-        } catch (Throwable ignored) { }
     }
 
     private static void notifyState() {
-        StateListener l = stateListener;
-        if (l != null) {
-            new Handler(Looper.getMainLooper()).post(l::onMediaStateChanged);
-        }
-        OverlayService.mediaStateChanged();
+        MAIN.post(() -> {
+            StateListener l = stateListener;
+            if (l != null) {
+                try { l.onMediaStateChanged(); } catch (Throwable ignored) { }
+            }
+            OverlayService.mediaStateChanged();
+        });
     }
 
     @Override
     public void onCreate() {
         super.onCreate();
+        CrashGuard.install(this);
         INSTANCE = this;
         destroyed = false;
+        finishing = false;
         createChannel();
     }
 
@@ -174,7 +190,12 @@ public class CleanMediaService extends Service {
         }
 
         int mode = intent != null ? intent.getIntExtra(EXTRA_MODE, MODE_RECORD) : MODE_RECORD;
-        goForeground(mode == MODE_LIVE ? "Preparing TikTok Live…" : "Preparing clean recording…");
+        currentRequestedMode = mode;
+        finishing = false;
+        if (!goForeground(mode == MODE_LIVE ? "Preparing TikTok Live…" : "Preparing clean recording…")) {
+            failAndStop("Could not start foreground media service (check notification permissions)");
+            return START_NOT_STICKY;
+        }
 
         int code = pendingCode;
         Intent data = pendingData;
@@ -195,6 +216,7 @@ public class CleanMediaService extends Service {
 
         releaseAll();
         lastError = "";
+        lastErrorMode = MODE_NONE;
 
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         if (mpm == null) {
@@ -205,7 +227,7 @@ public class CleanMediaService extends Service {
             projection = mpm.getMediaProjection(code, data);
         } catch (Throwable t) {
             CrashGuard.record(this, "CleanMediaService getMediaProjection", t);
-            failAndStop("Could not start projection: " + t.getMessage());
+            failAndStop("Could not start projection: " + describe(t));
             return START_NOT_STICKY;
         }
         if (projection == null) {
@@ -213,22 +235,22 @@ public class CleanMediaService extends Service {
             return START_NOT_STICKY;
         }
 
-        // Android 14+ requires registering MediaProjection.Callback BEFORE createVirtualDisplay()
+        // Android 14/15 requires registering MediaProjection.Callback BEFORE createVirtualDisplay()
         final MediaProjection proj = projection;
         projCallback = new MediaProjection.Callback() {
             @Override
             public void onStop() {
                 if (destroyed || projection != proj) return;
-                main.post(() -> {
+                MAIN.post(() -> {
                     if (destroyed || projection != proj) return;
-                    CrashGuard.step(CleanMediaService.this, "CleanMediaService MediaProjection onStop");
+                    CrashGuard.step(CleanMediaService.this, "CleanMediaService MediaProjection onStop (system/status bar)");
                     stopAndFinish();
                 });
             }
 
             @Override
             public void onCapturedContentResize(int width, int height) {
-                // Handled gracefully; VirtualDisplay scales content to the encoder/recorder surface.
+                // VirtualDisplay scales content to the encoder/recorder surface safely.
             }
 
             @Override
@@ -237,9 +259,11 @@ public class CleanMediaService extends Service {
             }
         };
         try {
-            projection.registerCallback(projCallback, main);
+            projection.registerCallback(projCallback, MAIN);
         } catch (Throwable t) {
             CrashGuard.record(this, "CleanMediaService registerCallback", t);
+            failAndStop("Could not register projection callback: " + describe(t));
+            return START_NOT_STICKY;
         }
 
         if (mode == MODE_LIVE) {
@@ -252,9 +276,15 @@ public class CleanMediaService extends Service {
 
     // ==================================================================== Clean 1080p60 MP4 Recording
 
+    @SuppressWarnings("deprecation")
+    private MediaRecorder createRecorder() {
+        return Build.VERSION.SDK_INT >= 31 ? new MediaRecorder(this) : new MediaRecorder();
+    }
+
     private void startCleanRecording() {
         int[][] attempts = buildRecordProfiles();
         String lastErr = "";
+        int dpi = Math.max(120, getResources().getDisplayMetrics().densityDpi);
 
         for (int[] cfg : attempts) {
             int w = cfg[0], h = cfg[1], fps = cfg[2], bitrate = cfg[3];
@@ -266,7 +296,7 @@ public class CleanMediaService extends Service {
                     break;
                 }
 
-                MediaRecorder mr = new MediaRecorder();
+                MediaRecorder mr = createRecorder();
                 mr.setVideoSource(MediaRecorder.VideoSource.SURFACE);
                 mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
                 mr.setOutputFile(outputPfd.getFileDescriptor());
@@ -274,33 +304,55 @@ public class CleanMediaService extends Service {
                 mr.setVideoSize(w, h);
                 mr.setVideoFrameRate(fps);
                 mr.setVideoEncodingBitRate(bitrate);
+                mr.setOnErrorListener((r, what, extra) -> {
+                    CrashGuard.note(CleanMediaService.this, "MediaRecorder error",
+                            "what=" + what + " extra=" + extra);
+                    MAIN.post(() -> {
+                        if (destroyed || finishing || recorder != mr) return;
+                        failAndStop("Recording error (" + what + ")");
+                    });
+                });
+                mr.setOnInfoListener((r, what, extra) -> {
+                    if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED) {
+                        MAIN.post(() -> {
+                            if (destroyed || finishing || recorder != mr) return;
+                            toast("Max recording file size reached — saving video");
+                            stopAndFinish();
+                        });
+                    }
+                });
                 mr.prepare();
 
                 Surface surf = mr.getSurface();
-                int dpi = getResources().getDisplayMetrics().densityDpi;
-                virtualDisplay = projection.createVirtualDisplay(
-                        "chesshint-clean-rec",
-                        w, h, dpi,
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                        surf, null, main);
+                if (virtualDisplay == null) {
+                    // Create VirtualDisplay ONLY ONCE per MediaProjection token (Android 14/15 rule!)
+                    virtualDisplay = projection.createVirtualDisplay(
+                            "chesshint-clean-rec",
+                            w, h, dpi,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                            surf, null, MAIN);
+                } else {
+                    virtualDisplay.resize(w, h, dpi);
+                    virtualDisplay.setSurface(surf);
+                }
                 mr.start();
 
                 recorder = mr;
                 activeMode = MODE_RECORD;
                 connecting = false;
-                startedAtMs = System.currentTimeMillis();
-                statusText = "Recording " + h + "p " + fps + "fps → Movies/ChessHintPanel";
-                goForeground("Clean Recording (" + w + "x" + h + " @ " + fps + "fps)");
+                startedAtElapsed = SystemClock.elapsedRealtime();
+                statusText = "Recording " + Math.min(w, h) + "p " + fps + "fps → Movies/ChessHintPanel";
+                goForeground("Clean Recording (" + w + "×" + h + " @ " + fps + "fps)");
                 toast("Clean recording started (" + w + "×" + h + " " + fps + "fps)");
                 CrashGuard.step(this, "Clean recording started " + w + "x" + h + "@" + fps);
                 notifyState();
                 return;
             } catch (Throwable t) {
-                lastErr = t.getClass().getSimpleName() + (t.getMessage() == null ? "" : ": " + t.getMessage());
+                lastErr = describe(t);
                 CrashGuard.step(this, "Clean recording attempt " + w + "x" + h + "@" + fps + " failed: " + lastErr);
+                // Detach surface without releasing the single VirtualDisplay so fallback profiles can reuse it.
                 if (virtualDisplay != null) {
-                    try { virtualDisplay.release(); } catch (Throwable ignored) { }
-                    virtualDisplay = null;
+                    try { virtualDisplay.setSurface(null); } catch (Throwable ignored) { }
                 }
                 cleanupRecorder();
                 deletePendingOutput();
@@ -310,7 +362,7 @@ public class CleanMediaService extends Service {
     }
 
     private void createMediaStoreOutput() throws Exception {
-        String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        String ts = new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date());
         outputName = "ChessHint_" + ts + ".mp4";
         ContentValues cv = new ContentValues();
         cv.put(MediaStore.Video.Media.DISPLAY_NAME, outputName);
@@ -326,24 +378,27 @@ public class CleanMediaService extends Service {
     }
 
     private void finalizeOutputFile() {
+        // Close FD first so all MP4 moov atoms are flushed before MediaStore indexes the file.
+        closeOutputPfd();
         if (outputUri != null) {
             try {
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.Video.Media.IS_PENDING, 0);
                 getContentResolver().update(outputUri, done, null, null);
                 toast("Saved Movies/ChessHintPanel/" + (outputName == null ? "video.mp4" : outputName));
-            } catch (Throwable ignored) { }
+            } catch (Throwable t) {
+                CrashGuard.record(this, "MediaStore finalize", t);
+            }
             outputUri = null;
         }
-        closeOutputPfd();
     }
 
     private void deletePendingOutput() {
+        closeOutputPfd();
         if (outputUri != null) {
             try { getContentResolver().delete(outputUri, null, null); } catch (Throwable ignored) { }
             outputUri = null;
         }
-        closeOutputPfd();
     }
 
     private void closeOutputPfd() {
@@ -397,7 +452,7 @@ public class CleanMediaService extends Service {
 
         activeMode = MODE_LIVE;
         connecting = true;
-        startedAtMs = 0;
+        startedAtElapsed = 0;
         statusText = "Connecting to TikTok Live…";
         goForeground("Connecting to TikTok Live…");
         notifyState();
@@ -406,7 +461,7 @@ public class CleanMediaService extends Service {
                 new CleanStreamEncoder.Callback() {
                     @Override
                     public void onConnecting() {
-                        main.post(() -> {
+                        MAIN.post(() -> {
                             if (destroyed || streamEncoder == null) return;
                             connecting = true;
                             statusText = "Connecting to TikTok Live…";
@@ -416,13 +471,24 @@ public class CleanMediaService extends Service {
                     }
 
                     @Override
+                    public void onReconnecting(int attempt, int maxAttempts) {
+                        MAIN.post(() -> {
+                            if (destroyed || streamEncoder == null) return;
+                            connecting = true;
+                            statusText = "Reconnecting to TikTok Live (" + attempt + "/" + maxAttempts + ")…";
+                            goForeground(statusText);
+                            notifyState();
+                        });
+                    }
+
+                    @Override
                     public void onLive() {
-                        main.post(() -> {
+                        MAIN.post(() -> {
                             if (destroyed || streamEncoder == null) return;
                             connecting = false;
-                            startedAtMs = System.currentTimeMillis();
+                            if (startedAtElapsed == 0) startedAtElapsed = SystemClock.elapsedRealtime();
                             statusText = "LIVE • " + w + "×" + h + " @ " + fps + "fps";
-                            goForeground("TikTok LIVE (" + w + "x" + h + " @ " + fps + "fps)");
+                            goForeground("TikTok LIVE (" + w + "×" + h + " @ " + fps + "fps)");
                             toast("TikTok Live started!");
                             CrashGuard.step(CleanMediaService.this, "TikTok Live started " + w + "x" + h + "@" + fps);
                             notifyState();
@@ -431,7 +497,7 @@ public class CleanMediaService extends Service {
 
                     @Override
                     public void onError(String message) {
-                        main.post(() -> {
+                        MAIN.post(() -> {
                             if (destroyed) return;
                             CrashGuard.note(CleanMediaService.this, "TikTok Live", message);
                             failAndStop("Live error: " + message);
@@ -440,8 +506,8 @@ public class CleanMediaService extends Service {
 
                     @Override
                     public void onStopped() {
-                        main.post(() -> {
-                            if (!destroyed && activeMode == MODE_LIVE) {
+                        MAIN.post(() -> {
+                            if (!destroyed && !finishing && activeMode == MODE_LIVE) {
                                 stopAndFinish();
                             }
                         });
@@ -450,18 +516,18 @@ public class CleanMediaService extends Service {
 
         try {
             Surface surf = enc.prepareSurface();
-            int dpi = getResources().getDisplayMetrics().densityDpi;
+            int dpi = Math.max(120, getResources().getDisplayMetrics().densityDpi);
             virtualDisplay = projection.createVirtualDisplay(
                     "chesshint-clean-live",
                     w, h, dpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    surf, null, main);
+                    surf, null, MAIN);
             streamEncoder = enc;
             enc.start();
         } catch (Throwable t) {
             CrashGuard.record(this, "CleanMediaService startLiveStream", t);
             enc.stop();
-            failAndStop("Could not start live encoder: " + t.getMessage());
+            failAndStop("Could not start live encoder: " + describe(t));
         }
     }
 
@@ -476,14 +542,16 @@ public class CleanMediaService extends Service {
     }
 
     private void stopAndFinish() {
+        if (finishing) return;
+        finishing = true;
         boolean wasRecording = (activeMode == MODE_RECORD && recorder != null);
         releaseAll();
-        if (wasRecording) {
+        if (wasRecording && (lastError == null || lastError.isEmpty())) {
             toast("Clean recording stopped");
         }
         activeMode = MODE_NONE;
         connecting = false;
-        startedAtMs = 0;
+        startedAtElapsed = 0;
         if (lastError == null || lastError.isEmpty()) {
             statusText = "";
         }
@@ -531,10 +599,11 @@ public class CleanMediaService extends Service {
     @Override
     public void onDestroy() {
         destroyed = true;
+        finishing = true;
         releaseAll();
         activeMode = MODE_NONE;
         connecting = false;
-        startedAtMs = 0;
+        startedAtElapsed = 0;
         if (INSTANCE == this) INSTANCE = null;
         notifyState();
         super.onDestroy();
@@ -546,6 +615,7 @@ public class CleanMediaService extends Service {
     private void createChannel() {
         try {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return;
             NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Clean Record & Live",
                     NotificationManager.IMPORTANCE_LOW);
             ch.setShowBadge(false);
@@ -553,7 +623,7 @@ public class CleanMediaService extends Service {
         } catch (Throwable ignored) { }
     }
 
-    private void goForeground(String text) {
+    private boolean goForeground(String text) {
         PendingIntent open = PendingIntent.getActivity(this, 10,
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
@@ -563,7 +633,7 @@ public class CleanMediaService extends Service {
         Notification n = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle("Chess Hint Panel — Clean Capture")
-                .setContentText(text)
+                .setContentText(text == null ? "Running" : text)
                 .setContentIntent(open)
                 .addAction(new Notification.Action.Builder(R.drawable.ic_stat, "STOP", stop).build())
                 .setOngoing(true)
@@ -574,9 +644,10 @@ public class CleanMediaService extends Service {
             } else {
                 startForeground(NOTIF_ID, n);
             }
+            return true;
         } catch (Throwable t) {
             CrashGuard.record(this, "CleanMediaService startForeground", t);
-            try { startForeground(NOTIF_ID, n); } catch (Throwable ignored) { }
+            return false;
         }
     }
 
@@ -585,14 +656,16 @@ public class CleanMediaService extends Service {
         Point p = new Point();
         try {
             WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-            if (Build.VERSION.SDK_INT >= 30) {
-                Rect b = wm.getMaximumWindowMetrics().getBounds();
-                p.set(b.width(), b.height());
-            } else {
-                Display d = wm.getDefaultDisplay();
-                DisplayMetrics dm = new DisplayMetrics();
-                d.getRealMetrics(dm);
-                p.set(dm.widthPixels, dm.heightPixels);
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    Rect b = wm.getMaximumWindowMetrics().getBounds();
+                    p.set(b.width(), b.height());
+                } else {
+                    Display d = wm.getDefaultDisplay();
+                    DisplayMetrics dm = new DisplayMetrics();
+                    d.getRealMetrics(dm);
+                    p.set(dm.widthPixels, dm.heightPixels);
+                }
             }
         } catch (Throwable ignored) { }
         if (p.x <= 0 || p.y <= 0) {
@@ -602,9 +675,16 @@ public class CleanMediaService extends Service {
         return p;
     }
 
+    private static String describe(Throwable t) {
+        if (t == null) return "Unknown error";
+        String m = t.getMessage();
+        return t.getClass().getSimpleName() + (m == null || m.isEmpty() ? "" : ": " + m);
+    }
+
     private void toast(String s) {
-        main.post(() -> {
-            try { Toast.makeText(CleanMediaService.this, s, Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) { }
+        if (s == null || s.isEmpty()) return;
+        MAIN.post(() -> {
+            try { Toast.makeText(getApplicationContext(), s, Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) { }
         });
     }
 }

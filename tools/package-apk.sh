@@ -5,7 +5,7 @@
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
-BT="${ANDROID_BUILD_TOOLS:-$SDK/build-tools/34.0.0}"
+BT="${ANDROID_BUILD_TOOLS:-$SDK/build-tools/35.0.0}"
 JDK_HOME="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
 KEYTOOL="$JDK_HOME/bin/keytool"; [ -x "$KEYTOOL" ] || KEYTOOL=keytool
 export PATH="$JDK_HOME/bin:$PATH"

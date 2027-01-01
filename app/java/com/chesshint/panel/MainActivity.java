@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,6 +18,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -49,6 +51,7 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
     private final Runnable mediaTick = new Runnable() {
         @Override
         public void run() {
+            if (isFinishing() || isDestroyed()) return;
             refreshMediaCards();
             if (CleanMediaService.isRecording() || CleanMediaService.isStreaming()) {
                 uiHandler.postDelayed(this, 1000);
@@ -66,7 +69,9 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
             setContentView(build());
         } catch (Throwable t) {
             CrashGuard.record(this, "home screen", t);
-            setContentView(new TextView(this));
+            TextView fallback = new TextView(this);
+            fallback.setText("UI error — restart the app");
+            setContentView(fallback);
         }
         askNotifications();
     }
@@ -94,7 +99,15 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
     }
 
     @Override
+    protected void onDestroy() {
+        CleanMediaService.setStateListener(null);
+        uiHandler.removeCallbacksAndMessages(null);
+        super.onDestroy();
+    }
+
+    @Override
     public void onMediaStateChanged() {
+        if (isFinishing() || isDestroyed()) return;
         refreshMediaCards();
         uiHandler.removeCallbacks(mediaTick);
         if (CleanMediaService.isRecording() || CleanMediaService.isStreaming()) {
@@ -108,8 +121,16 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(Ui.BG);
         LinearLayout root = Ui.column(this);
-        int pad = Ui.dp(this, 14);
-        root.setPadding(pad, Ui.dp(this, 6), pad, Ui.dp(this, 24));
+        final int pad = Ui.dp(this, 14);
+        final int baseTop = Ui.dp(this, 8);
+        final int baseBot = Ui.dp(this, 24);
+        root.setPadding(pad, baseTop, pad, baseBot);
+        sv.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+            root.setPadding(pad + sys.left, baseTop + sys.top, pad + sys.right, baseBot + sys.bottom);
+            return insets;
+        });
         sv.addView(root);
 
         // ---- compact top navigation bar (no application name, zero wasted space)
@@ -284,8 +305,10 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
         dr.addView(Ui.ghostButton(this, "Refresh", v -> refresh()), weightLeft());
         dr.addView(Ui.ghostButton(this, "Copy", v -> {
             android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("chesshint", diagText.getText()));
-            toast("Diagnostics copied");
+            if (cm != null && diagText != null) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("chesshint", diagText.getText()));
+                toast("Diagnostics copied");
+            }
         }), weightRight());
         diag.addView(dr, Ui.lpTop(this, 0, 6));
         LinearLayout dr2 = Ui.row(this);
@@ -310,7 +333,7 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
         dr4.addView(Ui.primaryButton(this, "TEST SCREEN READING", Ui.ACCENT2, 0xFF06121F, v -> {
             OverlayService.selfTest();
             toast("Testing one picture...");
-            new Handler(Looper.getMainLooper()).postDelayed(this::refresh, 1600);
+            uiHandler.postDelayed(this::refresh, 1600);
         }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         diag.addView(dr4, Ui.lpTop(this, 0, 8));
         root.addView(diag, Ui.lpTop(this, 0, 12));
@@ -345,6 +368,7 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
     }
 
     private void toggleKeyVisibility() {
+        if (rtmpKeyInput == null || keyToggleBtn == null) return;
         keyVisible = !keyVisible;
         int sel = rtmpKeyInput.getSelectionEnd();
         rtmpKeyInput.setInputType(keyVisible
@@ -456,9 +480,8 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
         if (OverlayService.isRunning()) {
             OverlayService.retryCapture();
             toast("Retrying screen reading…");
-            Handler h = new Handler(Looper.getMainLooper());
-            h.postDelayed(this::refresh, 600);
-            h.postDelayed(this::refresh, 1600);
+            uiHandler.postDelayed(this::refresh, 600);
+            uiHandler.postDelayed(this::refresh, 1600);
         } else {
             startPanel();
         }
@@ -497,12 +520,12 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
             }
         }
         starting = false;
-        Handler h = new Handler(Looper.getMainLooper());
-        h.postDelayed(this::refresh, 500);
-        h.postDelayed(this::refresh, 1600);
+        uiHandler.postDelayed(this::refresh, 500);
+        uiHandler.postDelayed(this::refresh, 1600);
     }
 
     private void showAccessibilityDialog() {
+        if (isFinishing() || isDestroyed()) return;
         String msg = "Enable \"Chess Hint Panel Screen Reader\" in Accessibility settings so the app can take "
                 + "offline screenshots of the chess board.\n\n"
                 + "Unlike MediaProjection, this works alongside screen recorders and TikTok Live on Android 15 "
@@ -510,13 +533,15 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
                 + (Build.VERSION.SDK_INT >= 33
                     ? "\n\nTip (Android 13+): if the switch is grayed out as a restricted setting, tap App info → ⋮ → Allow restricted settings first."
                     : "");
-        new AlertDialog.Builder(this)
-                .setTitle("Enable Accessibility Screen Reading")
-                .setMessage(msg)
-                .setPositiveButton("Open Accessibility", (d, w) -> openAccessibilitySettings())
-                .setNeutralButton("App info", (d, w) -> openAppInfo())
-                .setNegativeButton("Cancel", null)
-                .show();
+        try {
+            new AlertDialog.Builder(this)
+                    .setTitle("Enable Accessibility Screen Reading")
+                    .setMessage(msg)
+                    .setPositiveButton("Open Accessibility", (d, w) -> openAccessibilitySettings())
+                    .setNeutralButton("App info", (d, w) -> openAppInfo())
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        } catch (Throwable ignored) { }
     }
 
     private void openAccessibilitySettings() {
@@ -540,7 +565,11 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
         try {
             startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
         } catch (Throwable t) {
-            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+            } catch (Throwable t2) {
+                toast("Open Settings → Apps → Display over other apps");
+            }
         }
     }
 
@@ -552,7 +581,7 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
     }
 
     private void refreshMediaCards() {
-        if (recBtn == null || liveBtn == null) return;
+        if (recBtn == null || liveBtn == null || recStatusText == null || liveStatusText == null) return;
         boolean rec = CleanMediaService.isRecording();
         boolean live = CleanMediaService.isStreaming();
         boolean conn = CleanMediaService.isConnecting();
@@ -613,6 +642,7 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
     }
 
     private void refresh() {
+        if (overlayRow == null || captureRow == null) return;
         boolean overlay = Settings.canDrawOverlays(this);
         boolean isStarting = OverlayService.isStarting();
         boolean running = OverlayService.isRunning();
@@ -621,11 +651,15 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
         captureGranted = a11yConnected;
 
         TextView om = (TextView) overlayRow.getTag();
-        om.setText(overlay ? "\u2714" : "\u2716");
-        om.setTextColor(overlay ? Ui.ACCENT : Ui.DANGER);
+        if (om != null) {
+            om.setText(overlay ? "\u2714" : "\u2716");
+            om.setTextColor(overlay ? Ui.ACCENT : Ui.DANGER);
+        }
         TextView cm = (TextView) captureRow.getTag();
-        cm.setText(a11yConnected ? "\u2714" : "\u2716");
-        cm.setTextColor(a11yConnected ? Ui.ACCENT : Ui.DANGER);
+        if (cm != null) {
+            cm.setText(a11yConnected ? "\u2714" : "\u2716");
+            cm.setTextColor(a11yConnected ? Ui.ACCENT : Ui.DANGER);
+        }
         if (captureSub != null) {
             captureSub.setText(a11yConnected
                     ? "active — offline screenshots alongside screen recorders"
@@ -634,18 +668,22 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
                         : "offline screenshots — runs alongside screen recorders"));
         }
 
-        statusDot.setTextColor((running || isStarting) ? Ui.ACCENT : Ui.DANGER);
-        statusText.setText(running ? "Panel is running" : (isStarting ? "Starting panel…" : "Panel is stopped"));
+        if (statusDot != null) statusDot.setTextColor((running || isStarting) ? Ui.ACCENT : Ui.DANGER);
+        if (statusText != null) statusText.setText(running ? "Panel is running" : (isStarting ? "Starting panel…" : "Panel is stopped"));
         int frames = OverlayService.framesSeen();
-        statusSub.setText(running
-                ? (OverlayService.hasCapture()
-                    ? (frames > 0 ? ("screen reading OK (" + frames + " pictures) — tap the ♞ bubble")
-                                  : "waiting for the first picture…")
-                    : (a11yConnected ? "waiting for screen reading…" : "enable Accessibility screen reading"))
-                : (isStarting ? "starting screen reading…" : "allow both permissions, then press START PANEL"));
-        actionBtn.setText((running || isStarting) ? "STOP PANEL" : "START PANEL");
-        actionBtn.setBackground(Ui.round((running || isStarting) ? 0xFF2A1620 : Ui.ACCENT, 0, this, 14));
-        actionBtn.setTextColor((running || isStarting) ? 0xFFFF7B8A : 0xFF06210F);
+        if (statusSub != null) {
+            statusSub.setText(running
+                    ? (OverlayService.hasCapture()
+                        ? (frames > 0 ? ("screen reading OK (" + frames + " pictures) — tap the ♞ bubble")
+                                      : "waiting for the first picture…")
+                        : (a11yConnected ? "waiting for screen reading…" : "enable Accessibility screen reading"))
+                    : (isStarting ? "starting screen reading…" : "allow both permissions, then press START PANEL"));
+        }
+        if (actionBtn != null) {
+            actionBtn.setText((running || isStarting) ? "STOP PANEL" : "START PANEL");
+            actionBtn.setBackground(Ui.round((running || isStarting) ? 0xFF2A1620 : Ui.ACCENT, 0, this, 14));
+            actionBtn.setTextColor((running || isStarting) ? 0xFFFF7B8A : 0xFF06210F);
+        }
 
         refreshMediaCards();
 
@@ -661,17 +699,19 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
             problem = CrashGuard.lastProblemSummary();
         }
         boolean show = problem != null && !problem.isEmpty() && !problemDismissed;
-        problemCard.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (show) problemText.setText(problem);
+        if (problemCard != null) problemCard.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show && problemText != null) problemText.setText(problem);
 
-        String styleName = new String[]{"Arrow + rings", "Arrow only", "Rings only", "Squares"}[Math.min(3, prefs.markerStyle())];
-        String strength = prefs.elo() <= 0 ? "MAX (3400+)" : prefs.elo() + " elo";
-        String fen = OverlayService.currentFen();
-        summary.setText("Marks: " + styleName + "  •  " + Markers.PALETTE_NAME[prefs.palette()] + "\n"
-                + "Strength: " + strength + "  •  " + String.format(Locale.US, "%.1fs", prefs.movetime() / 1000f) + " per hint\n"
-                + "Me: " + (prefs.whiteBottom() ? "white at the bottom" : "black at the bottom")
-                + "  •  Auto: " + (prefs.auto() ? "on" : "off") + "\n"
-                + (fen == null ? "Position: not tracked yet" : "Position: " + fen));
+        if (summary != null) {
+            String styleName = new String[]{"Arrow + rings", "Arrow only", "Rings only", "Squares"}[Math.min(3, prefs.markerStyle())];
+            String strength = prefs.elo() <= 0 ? "MAX (3400+)" : prefs.elo() + " elo";
+            String fen = OverlayService.currentFen();
+            summary.setText("Marks: " + styleName + "  •  " + Markers.PALETTE_NAME[prefs.palette()] + "\n"
+                    + "Strength: " + strength + "  •  " + String.format(Locale.US, "%.1fs", prefs.movetime() / 1000f) + " per hint\n"
+                    + "Me: " + (prefs.whiteBottom() ? "white at the bottom" : "black at the bottom")
+                    + "  •  Auto: " + (prefs.auto() ? "on" : "off") + "\n"
+                    + (fen == null ? "Position: not tracked yet" : "Position: " + fen));
+        }
     }
 
     private void shareLog() {

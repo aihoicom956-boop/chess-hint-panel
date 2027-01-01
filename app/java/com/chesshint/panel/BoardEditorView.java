@@ -47,8 +47,8 @@ public class BoardEditorView extends View {
     private int d(float v) { return Math.round(v * dp); }
 
     public void setBoard(Board b, Rect r, boolean wb) {
-        board = b.copy();
-        rect = new Rect(r);
+        board = b == null ? new Board() : b.copy();
+        rect = r == null ? new Rect() : new Rect(r);
         whiteBottom = wb;
         invalidate();
     }
@@ -71,37 +71,41 @@ public class BoardEditorView extends View {
         p.setColor(0xC0101018);
         c.drawRect(0, 0, W, H, p);
 
-        getLocationOnScreen(screenLoc);
+        screenLoc[0] = 0;
+        screenLoc[1] = 0;
+        try { getLocationOnScreen(screenLoc); } catch (Throwable ignored) { }
         c.save();
         c.translate(-screenLoc[0], -screenLoc[1]);
 
-        float s = rect.width() / 8f;
-        p.setColor(0xFFFFFFFF);
-        c.drawRect(rect, p);
-        for (int r = 0; r < 8; r++)
-            for (int f = 0; f < 8; f++) {
-                boolean light = ((r + f) & 1) == 0;
-                p.setColor(light ? 0xFFE9E2D0 : 0xFF9C7A54);
-                c.drawRect(rect.left + f * s, rect.top + r * s, rect.left + (f + 1) * s, rect.top + (r + 1) * s, p);
+        if (rect != null && rect.width() > 0 && board != null) {
+            float s = rect.width() / 8f;
+            p.setColor(0xFFFFFFFF);
+            c.drawRect(rect, p);
+            for (int r = 0; r < 8; r++)
+                for (int f = 0; f < 8; f++) {
+                    boolean light = ((r + f) & 1) == 0;
+                    p.setColor(light ? 0xFFE9E2D0 : 0xFF9C7A54);
+                    c.drawRect(rect.left + f * s, rect.top + r * s, rect.left + (f + 1) * s, rect.top + (r + 1) * s, p);
+                }
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(dp * 2f);
+            p.setColor(0xFF2A3B4D);
+            c.drawRect(rect, p);
+
+            for (int i = 0; i < 64; i++) {
+                int piece = board.s[i];
+                if (piece == 0) continue;
+                float cx = rect.left + (i % 8 + 0.5f) * s, cy = rect.top + (i / 8 + 0.5f) * s;
+                drawPiece(c, cx, cy, s * 0.86f, piece);
             }
-        p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(dp * 2f);
-        p.setColor(0xFF2A3B4D);
-        c.drawRect(rect, p);
 
-        for (int i = 0; i < 64; i++) {
-            int piece = board.s[i];
-            if (piece == 0) continue;
-            float cx = rect.left + (i % 8 + 0.5f) * s, cy = rect.top + (i / 8 + 0.5f) * s;
-            drawPiece(c, cx, cy, s * 0.86f, piece);
+            t.setTextSize(dp * 15);
+            t.setColor(0xFFFFFFFF);
+            c.drawText("Tap a square to change the piece", rect.centerX(), rect.top - d(46), t);
+            t.setTextSize(dp * 12);
+            t.setColor(0xFFB8CAD9);
+            c.drawText("\u25CF empty \u2192 \u2659 \u2658 \u2657 \u2656 \u2655 \u2654 (white) \u2192 \u265F \u265E \u265D \u265C \u265B \u265A (black) \u2192 \u25CB", rect.centerX(), rect.top - d(24), t);
         }
-
-        t.setTextSize(dp * 15);
-        t.setColor(0xFFFFFFFF);
-        c.drawText("Tap a square to change the piece", rect.centerX(), rect.top - d(46), t);
-        t.setTextSize(dp * 12);
-        t.setColor(0xFFB8CAD9);
-        c.drawText("\u25CF empty \u2192 \u2659 \u2658 \u2657 \u2656 \u2655 \u2654 (white) \u2192 \u265F \u265E \u265D \u265C \u265B \u265A (black) \u2192 \u25CB", rect.centerX(), rect.top - d(24), t);
 
         c.restore();
 
@@ -143,17 +147,23 @@ public class BoardEditorView extends View {
     public boolean onTouchEvent(MotionEvent e) {
         float x = e.getX(), y = e.getY();
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-            if (btnFlip.contains(x, y)) { l.onEditorFlip(); return true; }
-            if (btnCancel.contains(x, y)) { l.onEditorCancel(); return true; }
-            if (btnApply.contains(x, y)) { l.onEditorApply(board, whiteBottom); return true; }
+            if (btnFlip.contains(x, y)) { if (l != null) l.onEditorFlip(); return true; }
+            if (btnCancel.contains(x, y)) { if (l != null) l.onEditorCancel(); return true; }
+            if (btnApply.contains(x, y)) { if (l != null && board != null) l.onEditorApply(board, whiteBottom); return true; }
             if (btnClear.contains(x, y)) {
-                for (int i = 0; i < 64; i++) board.s[i] = 0;
-                invalidate();
+                if (board != null) {
+                    for (int i = 0; i < 64; i++) board.s[i] = 0;
+                    invalidate();
+                }
                 return true;
             }
-            getLocationOnScreen(screenLoc);
+            if (rect == null || rect.width() <= 0 || board == null) return true;
+            screenLoc[0] = 0;
+            screenLoc[1] = 0;
+            try { getLocationOnScreen(screenLoc); } catch (Throwable ignored) { }
             float sx = x + screenLoc[0], sy = y + screenLoc[1];
             float s = rect.width() / 8f;
+            if (s <= 0f) return true;
             int f = (int) ((sx - rect.left) / s), r = (int) ((sy - rect.top) / s);
             if (f >= 0 && f < 8 && r >= 0 && r < 8) {
                 int idx = r * 8 + f;
