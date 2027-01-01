@@ -457,12 +457,13 @@ public class CleanMediaService extends Service {
         goForeground("Connecting to TikTok Live…");
         notifyState();
 
+        final CleanStreamEncoder[] encRef = new CleanStreamEncoder[1];
         CleanStreamEncoder enc = new CleanStreamEncoder(w, h, fps, bitrate, url, key,
                 new CleanStreamEncoder.Callback() {
                     @Override
                     public void onConnecting() {
                         MAIN.post(() -> {
-                            if (destroyed || streamEncoder == null) return;
+                            if (destroyed || finishing || streamEncoder == null || streamEncoder != encRef[0]) return;
                             connecting = true;
                             statusText = "Connecting to TikTok Live…";
                             goForeground("Connecting to TikTok Live…");
@@ -473,7 +474,7 @@ public class CleanMediaService extends Service {
                     @Override
                     public void onReconnecting(int attempt, int maxAttempts) {
                         MAIN.post(() -> {
-                            if (destroyed || streamEncoder == null) return;
+                            if (destroyed || finishing || streamEncoder == null || streamEncoder != encRef[0]) return;
                             connecting = true;
                             statusText = "Reconnecting to TikTok Live (" + attempt + "/" + maxAttempts + ")…";
                             goForeground(statusText);
@@ -484,7 +485,7 @@ public class CleanMediaService extends Service {
                     @Override
                     public void onLive() {
                         MAIN.post(() -> {
-                            if (destroyed || streamEncoder == null) return;
+                            if (destroyed || finishing || streamEncoder == null || streamEncoder != encRef[0]) return;
                             connecting = false;
                             if (startedAtElapsed == 0) startedAtElapsed = SystemClock.elapsedRealtime();
                             statusText = "LIVE • " + w + "×" + h + " @ " + fps + "fps";
@@ -498,7 +499,7 @@ public class CleanMediaService extends Service {
                     @Override
                     public void onError(String message) {
                         MAIN.post(() -> {
-                            if (destroyed) return;
+                            if (destroyed || finishing || streamEncoder != encRef[0]) return;
                             CrashGuard.note(CleanMediaService.this, "TikTok Live", message);
                             failAndStop("Live error: " + message);
                         });
@@ -507,12 +508,13 @@ public class CleanMediaService extends Service {
                     @Override
                     public void onStopped() {
                         MAIN.post(() -> {
-                            if (!destroyed && !finishing && activeMode == MODE_LIVE) {
+                            if (!destroyed && !finishing && activeMode == MODE_LIVE && streamEncoder == encRef[0]) {
                                 stopAndFinish();
                             }
                         });
                     }
                 });
+        encRef[0] = enc;
 
         try {
             Surface surf = enc.prepareSurface();

@@ -260,23 +260,19 @@ public class SettingsActivity extends Activity {
             refreshAll();
         }));
 
-        // strength
+        // strength (locked to uncapped MAX)
         strengthRow.removeAllViews();
-        int[] elos = {-1, 2850, 2400, 1800, 1400};
-        String[] names = {"MAX", "2850", "2400", "1800", "1400"};
-        for (int i = 0; i < elos.length; i++) {
-            final int e = elos[i];
-            strengthRow.addView(Ui.chip(this, names[i], prefs.elo() == e, v -> {
-                prefs.setElo(e);
-                push();
-                refreshAll();
-            }));
-        }
+        strengthRow.addView(Ui.chip(this, "MAX (3400+ • Locked)", true, v -> {
+            prefs.setElo(Prefs.ELO_MAX);
+            push();
+            toast("Engine locked to MAX strength (Skill Level 20 • max Threads & Hash)");
+            refreshAll();
+        }));
 
-        // time
+        // thinking time (capped at 1.5s max)
         timeRow.removeAllViews();
-        int[] times = {500, 1000, 1500, 2000, 3000, 5000};
-        String[] tn = {"0.5s", "1s", "1.5s", "2.0s", "3.0s", "5s"};
+        int[] times = {500, 1000, 1500};
+        String[] tn = {"0.5s", "1.0s", "1.5s"};
         for (int i = 0; i < times.length; i++) {
             final int t = times[i];
             timeRow.addView(Ui.chip(this, tn[i], prefs.movetime() == t, v -> {

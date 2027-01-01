@@ -704,7 +704,7 @@ public class MainActivity extends Activity implements CleanMediaService.StateLis
 
         if (summary != null) {
             String styleName = new String[]{"Arrow + rings", "Arrow only", "Rings only", "Squares"}[Math.min(3, prefs.markerStyle())];
-            String strength = prefs.elo() <= 0 ? "MAX (3400+)" : prefs.elo() + " elo";
+            String strength = "MAX (3400+ • locked)";
             String fen = OverlayService.currentFen();
             summary.setText("Marks: " + styleName + "  •  " + Markers.PALETTE_NAME[prefs.palette()] + "\n"
                     + "Strength: " + strength + "  •  " + String.format(Locale.US, "%.1fs", prefs.movetime() / 1000f) + " per hint\n"

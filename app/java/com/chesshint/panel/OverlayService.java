@@ -642,7 +642,8 @@ public class OverlayService extends Service implements
         sb.append("floating windows: ").append(windowCount()).append('\n');
         if (!lastTest.isEmpty()) sb.append("screen test: ").append(lastTest).append('\n');
         sb.append("engine: ").append(s.engine != null && s.engine.isAlive() ? "ready" : "not running")
-                .append("  (hash ").append(Tune.EngineBudget.hashMb).append(" MB)").append('\n');
+                .append("  (MAX locked, ").append(Tune.EngineBudget.threads)
+                .append(" threads, hash ").append(Tune.EngineBudget.hashMb).append(" MB)").append('\n');
         Rect r = s.prefs.boardRect();
         sb.append("board frame: ").append(r == null ? "not set" : r.toShortString()).append('\n');
         sb.append("position: ").append(s.track == null ? "not tracked" : s.track.pos.fen());
@@ -1482,7 +1483,8 @@ public class OverlayService extends Service implements
             usePos = Chess.fromBoard(freshGuessed, wb, userSide);
             Chess.sanitize(usePos);
             track.reset(usePos);
-            bm = engine.bestMove(usePos.fen(), Math.max(800, prefs.movetime() / 2), prefs.elo());
+            int retryMs = Math.min(prefs.movetime(), Math.max(400, prefs.movetime() / 2));
+            bm = engine.bestMove(usePos.fen(), retryMs, prefs.elo());
             mv = UciEngine.moveOf(bm);
         }
 

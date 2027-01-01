@@ -44,12 +44,22 @@ public class Prefs {
     public boolean auto() { return sp.getBoolean("auto_v3", true); }
     public void setAuto(boolean b) { sp.edit().putBoolean("auto_v3", b).apply(); }
 
-    /** -1 = maximum strength, else a target Elo (1350..2850) */
-    public int elo() { return sp.getInt("elo", -1); }
-    public void setElo(int e) { sp.edit().putBoolean("elo_set", true).putInt("elo", e).apply(); }
+    public static final int ELO_MAX = -1;
+    public static final int MIN_MOVETIME_MS = 500;
+    public static final int MAX_MOVETIME_MS = 1500;
+    public static final int DEFAULT_MOVETIME_MS = 1500;
 
-    public int movetime() { return sp.getInt("mt_v3", 1800); }
-    public void setMovetime(int ms) { sp.edit().putInt("mt_v3", ms).apply(); }
+    public static int clampMovetime(int ms) {
+        return Math.max(MIN_MOVETIME_MS, Math.min(MAX_MOVETIME_MS, ms));
+    }
+
+    /** Locked to uncapped MAX strength (3400+ ELO, UCI_LimitStrength=false, Skill Level=20). */
+    public int elo() { return ELO_MAX; }
+    public void setElo(int e) { sp.edit().putBoolean("elo_set", true).putInt("elo", ELO_MAX).apply(); }
+
+    /** Thinking time per hint in ms, clamped to 500..1500ms (default 1500ms). */
+    public int movetime() { return clampMovetime(sp.getInt("mt_v3", DEFAULT_MOVETIME_MS)); }
+    public void setMovetime(int ms) { sp.edit().putInt("mt_v3", clampMovetime(ms)).apply(); }
 
     // ------------------------------------------------------------- appearance
 

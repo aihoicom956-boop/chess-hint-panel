@@ -77,14 +77,25 @@ public class UciEngine {
     public String pollRaw(long ms) throws InterruptedException { return echo.poll(ms, TimeUnit.MILLISECONDS); }
     public boolean isThinking() { return thinking; }
 
-    private int hashMb = 16;
+    public static final int MAX_MOVETIME_MS = 1500;
+    public static final int MAX_THREADS = 8;
+    public static final int MAX_HASH_MB = 128;
+
+    private int hashMb = 64;
     private int threadsWanted = 0;
+
+    public static int clampMoveTime(int moveTimeMs) {
+        return Math.max(100, Math.min(MAX_MOVETIME_MS, moveTimeMs));
+    }
 
     /** memory / thread budget, decided once at start-up by Tune */
     public void setBudget(int hashMb, int threads) {
-        this.hashMb = Math.max(8, Math.min(128, hashMb));
-        this.threadsWanted = Math.max(0, threads);
+        this.hashMb = Math.max(8, Math.min(MAX_HASH_MB, hashMb));
+        this.threadsWanted = Math.max(0, Math.min(MAX_THREADS, threads));
     }
+
+    public int hashMb() { return hashMb; }
+    public int threadsWanted() { return threadsWanted; }
 
     public boolean start() {
         synchronized (startLock) {
@@ -111,10 +122,11 @@ public class UciEngine {
                 nativeWrite("uci");
                 String l = hand.poll(5000, TimeUnit.MILLISECONDS);
                 if (l == null) { alive = false; return false; }
-                int threads = threadsWanted > 0 ? threadsWanted
-                        : Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+                int threads = threadsWanted > 0 ? Math.min(MAX_THREADS, threadsWanted)
+                        : Math.max(1, Math.min(MAX_THREADS, Runtime.getRuntime().availableProcessors()));
                 nativeWrite("setoption name Threads value " + threads);
                 nativeWrite("setoption name Hash value " + hashMb);
+                nativeWrite("setoption name UCI_LimitStrength value false");
                 nativeWrite("setoption name Skill Level value 20");
                 nativeWrite("setoption name Ponder value false");
                 nativeWrite("isready");
@@ -172,10 +184,14 @@ public class UciEngine {
         try { nativeWrite(cmd); } catch (Throwable ignored) { }
     }
 
-    /** @param elo -1 = uncapped MAX strength (3400+), otherwise UCI_Elo target (1350..2850) */
+    /**
+     * Searches the position with Stockfish locked at uncapped MAX strength (3400+ ELO,
+     * UCI_LimitStrength=false, Skill Level=20). {@code elo} is ignored; {@code moveTimeMs}
+     * is clamped to 100..1500ms.
+     */
     public String bestMove(String fen, int moveTimeMs, int elo) {
         if (!alive || fen == null || fen.trim().isEmpty()) return null;
-        int clampedMs = Math.max(100, Math.min(30000, moveTimeMs));
+        int clampedMs = clampMoveTime(moveTimeMs);
         synchronized (searchLock) {
             if (!alive) return null;
             try {
@@ -189,21 +205,20 @@ public class UciEngine {
                 send("isready");
                 hand.poll(2500, TimeUnit.MILLISECONDS);
                 best.clear();
-                if (elo > 0) {
-                    send("setoption name UCI_LimitStrength value true");
-                    send("setoption name UCI_Elo value " + Math.max(1350, Math.min(2850, elo)));
-                } else {
-                    send("setoption name UCI_LimitStrength value false");
-                    send("setoption name Skill Level value 20");
-                }
+                send("setoption name UCI_LimitStrength value false");
+                send("setoption name Skill Level value 20");
                 send("position fen " + fen.trim());
                 depth = 0; scoreCp = 0; mateIn = 0;
                 thinking = true;
                 send("go movetime " + clampedMs);
                 String line = best.poll(clampedMs + 8000L, TimeUnit.MILLISECONDS);
+                if (line == null) {
+                    send("stop");
+                }
                 thinking = false;
                 return line;
             } catch (Throwable t) {
+                send("stop");
                 thinking = false;
                 return null;
             }

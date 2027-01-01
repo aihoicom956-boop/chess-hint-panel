@@ -7,19 +7,19 @@ package com.chesshint.panel;
 public class Tune {
 
     public static void apply() {
-        // keep the engine's memory modest on devices with little RAM
+        // Use maximum safe Hash & Threads budget for MAX-strength Stockfish searches (<= 1.5s bursts).
         try {
             long maxHeap = Runtime.getRuntime().maxMemory() / (1024 * 1024);
             EngineBudget.heapMb = (int) maxHeap;
-            EngineBudget.hashMb = maxHeap < 192 ? 8 : (maxHeap < 384 ? 16 : 32);
-            EngineBudget.threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+            EngineBudget.hashMb = maxHeap < 192 ? 32 : (maxHeap < 384 ? 64 : 128);
+            EngineBudget.threads = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
         } catch (Throwable ignored) { }
     }
 
-    /** how much memory the engine is allowed to use - set once at start-up */
+    /** how much memory and threads the engine is allowed to use - set once at start-up */
     public static class EngineBudget {
-        public static int heapMb = 128;
-        public static int hashMb = 16;
-        public static int threads = 2;
+        public static int heapMb = 256;
+        public static int hashMb = 64;
+        public static int threads = 4;
     }
 }
