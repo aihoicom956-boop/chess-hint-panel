@@ -33,6 +33,7 @@ public class UciEngine {
 
     private final Object searchLock = new Object();
     private final Object startLock = new Object();
+    private final Object cacheLock = new Object();
     private final ArrayBlockingQueue<String> raw = new ArrayBlockingQueue<>(4096);
     private final ArrayBlockingQueue<String> best = new ArrayBlockingQueue<>(8);
     private final ArrayBlockingQueue<String> hand = new ArrayBlockingQueue<>(8);
@@ -41,11 +42,24 @@ public class UciEngine {
     private Thread pump;
     private volatile boolean alive;
     private volatile boolean thinking;
+    private volatile boolean pondering;
+    private volatile boolean ponderStopping;
+    private volatile String ponderFen;
+    private volatile long ponderStartedNanos;
+    private volatile int ponderHits;
+
+    private String cachedFenKey;
+    private String cachedBestLine;
+    private int cachedDepth;
+    private int cachedScoreCp;
+    private int cachedMateIn;
+    private String cachedPonderMove = "";
 
     public volatile int depth;
     public volatile int scoreCp;
     public volatile int mateIn;
     public volatile String lastName = "";
+    public volatile String lastPonderMove = "";
 
     public static synchronized boolean loadLibrary() {
         if (libOk) return true;
@@ -76,7 +90,10 @@ public class UciEngine {
     public void clearRaw() { raw.clear(); echo.clear(); }
     public String pollRaw(long ms) throws InterruptedException { return echo.poll(ms, TimeUnit.MILLISECONDS); }
     public boolean isThinking() { return thinking; }
+    public boolean isPondering() { return pondering; }
+    public int ponderHits() { return ponderHits; }
 
+    public static final int MIN_MOVETIME_MS = 100;
     public static final int MAX_MOVETIME_MS = 1500;
     public static final int MAX_THREADS = 8;
     public static final int MAX_HASH_MB = 128;
@@ -85,7 +102,30 @@ public class UciEngine {
     private int threadsWanted = 0;
 
     public static int clampMoveTime(int moveTimeMs) {
-        return Math.max(100, Math.min(MAX_MOVETIME_MS, moveTimeMs));
+        return Math.max(MIN_MOVETIME_MS, Math.min(MAX_MOVETIME_MS, moveTimeMs));
+    }
+
+    /** Normalized FEN key (first 4 fields: board, side, castling, ep) for ponder cache matching. */
+    public static String fenKey(String fen) {
+        if (fen == null) return "";
+        String[] p = fen.trim().split("\\s+");
+        if (p.length < 2) return "";
+        String castling = p.length >= 3 ? p[2] : "-";
+        String ep = p.length >= 4 ? p[3] : "-";
+        return p[0] + " " + p[1] + " " + castling + " " + ep;
+    }
+
+    /** Extracts the predicted opponent reply from "bestmove e2e4 ponder e7e5". */
+    public static String ponderOf(String bestLine) {
+        if (bestLine == null) return null;
+        String[] t = bestLine.trim().split("\\s+");
+        for (int i = 0; i < t.length - 1; i++) {
+            if ("ponder".equals(t[i])) {
+                String pm = t[i + 1];
+                return "(none)".equals(pm) ? null : pm;
+            }
+        }
+        return null;
     }
 
     /** memory / thread budget, decided once at start-up by Tune */
@@ -105,6 +145,11 @@ public class UciEngine {
             best.clear();
             hand.clear();
             echo.clear();
+            clearPonderCache();
+            pondering = false;
+            ponderStopping = false;
+            ponderFen = null;
+            ponderHits = 0;
             try {
                 nativeInit();
             } catch (Throwable t) {
@@ -128,7 +173,7 @@ public class UciEngine {
                 nativeWrite("setoption name Hash value " + hashMb);
                 nativeWrite("setoption name UCI_LimitStrength value false");
                 nativeWrite("setoption name Skill Level value 20");
-                nativeWrite("setoption name Ponder value false");
+                nativeWrite("setoption name Ponder value true");
                 nativeWrite("isready");
                 hand.poll(5000, TimeUnit.MILLISECONDS);
                 return true;
@@ -139,6 +184,17 @@ public class UciEngine {
         }
     }
 
+    private void clearPonderCache() {
+        synchronized (cacheLock) {
+            cachedFenKey = null;
+            cachedBestLine = null;
+            cachedDepth = 0;
+            cachedScoreCp = 0;
+            cachedMateIn = 0;
+            cachedPonderMove = "";
+        }
+    }
+
     private void pumpLoop() {
         try {
             while (alive) {
@@ -146,6 +202,22 @@ public class UciEngine {
                 if (line == null) continue;
                 if (!echo.offer(line)) { echo.poll(); echo.offer(line); }
                 if (line.startsWith("bestmove")) {
+                    String pm = ponderOf(line);
+                    lastPonderMove = pm == null ? "" : pm;
+                    String pFen = ponderFen;
+                    boolean wasPonder = pondering && !ponderStopping;
+                    if (wasPonder && pFen != null && moveOf(line) != null) {
+                        synchronized (cacheLock) {
+                            cachedFenKey = pFen;
+                            cachedBestLine = line;
+                            cachedDepth = depth;
+                            cachedScoreCp = scoreCp;
+                            cachedMateIn = mateIn;
+                            cachedPonderMove = lastPonderMove;
+                        }
+                    }
+                    pondering = false;
+                    ponderStopping = false;
                     thinking = false;
                     if (!best.offer(line)) {
                         best.poll();
@@ -185,30 +257,142 @@ public class UciEngine {
     }
 
     /**
+     * Starts a bounded background ponder pre-search for our predicted next turn while the
+     * opponent is thinking. Returns immediately after issuing {@code go movetime <maxMs>}.
+     */
+    public void startPonder(String fen, int maxMs) {
+        if (!alive || fen == null) return;
+        String key = fenKey(fen);
+        if (key.isEmpty()) return;
+        int boundMs = Math.max(500, Math.min(20000, maxMs));
+        synchronized (searchLock) {
+            if (!alive) return;
+            if (pondering && key.equals(ponderFen)) return;
+            synchronized (cacheLock) {
+                if (key.equals(cachedFenKey) && cachedBestLine != null) return;
+            }
+            try {
+                clearPonderCache();
+                if (thinking) {
+                    ponderStopping = true;
+                    pondering = false;
+                    ponderFen = null;
+                    send("stop");
+                    best.poll(500, TimeUnit.MILLISECONDS);
+                    thinking = false;
+                    ponderStopping = false;
+                }
+                hand.clear();
+                send("isready");
+                hand.poll(1000, TimeUnit.MILLISECONDS);
+                best.clear();
+                send("setoption name UCI_LimitStrength value false");
+                send("setoption name Skill Level value 20");
+                send("setoption name Ponder value true");
+                send("position fen " + fen.trim());
+                depth = 0; scoreCp = 0; mateIn = 0; lastPonderMove = "";
+                ponderFen = key;
+                ponderStopping = false;
+                ponderStartedNanos = System.nanoTime();
+                pondering = true;
+                thinking = true;
+                send("go movetime " + boundMs);
+            } catch (Throwable t) {
+                pondering = false;
+                ponderStopping = false;
+                ponderFen = null;
+                thinking = false;
+            }
+        }
+    }
+
+    /** Non-blocking cancellation of an active background ponder search (safe on main thread). */
+    public void cancelPonder() {
+        clearPonderCache();
+        if (pondering) {
+            ponderStopping = true;
+            pondering = false;
+            ponderFen = null;
+            if (alive) {
+                try { nativeWrite("stop"); } catch (Throwable ignored) { }
+            }
+        }
+    }
+
+    /**
      * Searches the position with Stockfish locked at uncapped MAX strength (3400+ ELO,
-     * UCI_LimitStrength=false, Skill Level=20). {@code elo} is ignored; {@code moveTimeMs}
-     * is clamped to 100..1500ms.
+     * UCI_LimitStrength=false, Skill Level=20, Ponder=true). {@code elo} is ignored;
+     * {@code moveTimeMs} is clamped to 100..1500ms. Reuses a completed or live ponder
+     * search on matching positions for sub-50ms instant moves.
      */
     public String bestMove(String fen, int moveTimeMs, int elo) {
         if (!alive || fen == null || fen.trim().isEmpty()) return null;
         int clampedMs = clampMoveTime(moveTimeMs);
+        String targetKey = fenKey(fen);
         synchronized (searchLock) {
             if (!alive) return null;
             try {
-                if (thinking) {
-                    send("stop");
-                    // Wait for the interrupted search's bestmove so it cannot poison the next search.
-                    best.poll(1500, TimeUnit.MILLISECONDS);
+                // 1) Instant hit on a completed background ponder search
+                synchronized (cacheLock) {
+                    if (!targetKey.isEmpty() && targetKey.equals(cachedFenKey) && cachedBestLine != null) {
+                        String hit = cachedBestLine;
+                        depth = cachedDepth;
+                        scoreCp = cachedScoreCp;
+                        mateIn = cachedMateIn;
+                        lastPonderMove = cachedPonderMove == null ? "" : cachedPonderMove;
+                        cachedFenKey = null;
+                        cachedBestLine = null;
+                        ponderHits++;
+                        return hit;
+                    }
+                }
+
+                // 2) Fast hit on an in-progress background ponder search for this exact position
+                if (thinking && pondering && !targetKey.isEmpty() && targetKey.equals(ponderFen)) {
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - ponderStartedNanos));
+                    long remain = (depth >= 12 || elapsedMs >= clampedMs) ? 0L : Math.min(clampedMs, clampedMs - elapsedMs);
+                    String line = null;
+                    if (remain > 0L) {
+                        line = best.poll(remain, TimeUnit.MILLISECONDS);
+                    }
+                    if (line == null) {
+                        ponderStopping = true;
+                        send("stop");
+                        line = best.poll(500, TimeUnit.MILLISECONDS);
+                    }
+                    pondering = false;
+                    ponderStopping = false;
+                    ponderFen = null;
                     thinking = false;
+                    clearPonderCache();
+                    if (line != null && moveOf(line) != null) {
+                        ponderHits++;
+                        return line;
+                    }
+                }
+
+                // 3) Ponder miss: stop any stale search cleanly, then run MAX-strength search
+                clearPonderCache();
+                if (thinking) {
+                    ponderStopping = true;
+                    pondering = false;
+                    ponderFen = null;
+                    send("stop");
+                    best.poll(600, TimeUnit.MILLISECONDS);
+                    thinking = false;
+                    ponderStopping = false;
                 }
                 hand.clear();
                 send("isready");
-                hand.poll(2500, TimeUnit.MILLISECONDS);
+                hand.poll(1500, TimeUnit.MILLISECONDS);
                 best.clear();
                 send("setoption name UCI_LimitStrength value false");
                 send("setoption name Skill Level value 20");
                 send("position fen " + fen.trim());
-                depth = 0; scoreCp = 0; mateIn = 0;
+                depth = 0; scoreCp = 0; mateIn = 0; lastPonderMove = "";
+                ponderFen = null;
+                pondering = false;
+                ponderStopping = false;
                 thinking = true;
                 send("go movetime " + clampedMs);
                 String line = best.poll(clampedMs + 8000L, TimeUnit.MILLISECONDS);
@@ -219,6 +403,9 @@ public class UciEngine {
                 return line;
             } catch (Throwable t) {
                 send("stop");
+                pondering = false;
+                ponderStopping = false;
+                ponderFen = null;
                 thinking = false;
                 return null;
             }
@@ -237,6 +424,10 @@ public class UciEngine {
 
     /** Non-blocking stop safe to invoke on the main UI thread while a search is running. */
     public void stop() {
+        ponderStopping = true;
+        pondering = false;
+        ponderFen = null;
+        clearPonderCache();
         if (alive) {
             try { nativeWrite("stop"); } catch (Throwable ignored) { }
         }

@@ -24,9 +24,9 @@ import java.util.concurrent.TimeUnit;
  * Android 11–15 / API 30–35).
  *
  * Safety guarantees:
- *  1) Strict monotonic cooldown (SystemClock.elapsedRealtime()) defaulting to 1050 ms across all
- *     Android versions (~1 call/sec AOSP/OEM limit), with adaptive backoff up to 2000 ms on
- *     ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT so Auto hints never thrash or crash.
+ *  1) Strict monotonic cooldown (SystemClock.elapsedRealtime()) defaulting to 1010 ms across all
+ *     Android versions (~1 call/sec AOSP/OEM limit), with gentle adaptive backoff up to 1400 ms and
+ *     120 ms retry on ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT (healing back to 1010 ms on clean streaks).
  *  2) Leak-free HardwareBuffer -> software ARGB_8888 Bitmap conversion: always recycles the
  *     temporary hardware wrapper bitmap and closes HardwareBuffer in finally.
  *  3) Cancellation-safe late callbacks: if a request times out or release() runs while the OS
@@ -36,8 +36,8 @@ import java.util.concurrent.TimeUnit;
 public class ScreenGrab {
 
     private static final int ERROR_SECURE_WINDOW = 6; // AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW (API 34+)
-    private static final long DEFAULT_MIN_INTERVAL_MS = 1050L;
-    private static final long MAX_MIN_INTERVAL_MS = 2000L;
+    private static final long DEFAULT_MIN_INTERVAL_MS = 1010L;
+    private static final long MAX_MIN_INTERVAL_MS = 1400L;
 
     private final Context ctx;
     private final ExecutorService captureExec;
@@ -55,6 +55,7 @@ public class ScreenGrab {
     private volatile long lastAttemptAtElapsed = 0;
     private volatile long minIntervalMs = DEFAULT_MIN_INTERVAL_MS;
     private volatile int rateLimitHits = 0;
+    private int cleanStreak = 0;
 
     public ScreenGrab(Context ctx) {
         Context app = ctx != null ? ctx.getApplicationContext() : null;
@@ -86,9 +87,9 @@ public class ScreenGrab {
         return minIntervalMs;
     }
 
-    /** Recommended polling interval for Auto Mode so background reads stay below the ~1/sec limit. */
+    /** Tight polling interval for Auto Mode matched right above the 1010ms Android 15 limit. */
     public long recommendedPollMs() {
-        return Math.max(1100L, minIntervalMs + 80L);
+        return Math.max(1020L, minIntervalMs + 10L);
     }
 
     /** Number of times Android returned ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT in this session. */
@@ -237,7 +238,7 @@ public class ScreenGrab {
                             return null;
                         }
                         try {
-                            Thread.sleep(Math.min(waitCooldown, 400L));
+                            Thread.sleep(Math.min(waitCooldown, 80L));
                         } catch (InterruptedException ignored) {
                             Thread.currentThread().interrupt();
                             return null;
@@ -295,6 +296,11 @@ public class ScreenGrab {
                             return null;
                         }
                         frames++;
+                        cleanStreak++;
+                        if (cleanStreak >= 6 && minIntervalMs > DEFAULT_MIN_INTERVAL_MS) {
+                            minIntervalMs = Math.max(DEFAULT_MIN_INTERVAL_MS, minIntervalMs - 20L);
+                            cleanStreak = 0;
+                        }
                         lastFrameBlank = blank;
                         lastFrameAtElapsed = SystemClock.elapsedRealtime();
                         frameSeq++;
@@ -316,8 +322,9 @@ public class ScreenGrab {
                 lastError = outcome.error == null ? "screenshot failed" : outcome.error;
                 if (outcome.errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                     rateLimitHits++;
-                    minIntervalMs = Math.min(MAX_MIN_INTERVAL_MS, minIntervalMs + 200L);
-                    long backoff = Math.min(500L, Math.max(250L, minIntervalMs / 2));
+                    cleanStreak = 0;
+                    minIntervalMs = Math.min(MAX_MIN_INTERVAL_MS, minIntervalMs + 40L);
+                    long backoff = 120L;
                     if (SystemClock.elapsedRealtime() + backoff < deadline) {
                         try {
                             Thread.sleep(backoff);
@@ -346,7 +353,7 @@ public class ScreenGrab {
     }
 
     public Bitmap grabStable(Runnable unusedNudge) {
-        long timeout = Math.max(2400L, minIntervalMs + 1100L);
+        long timeout = Math.max(2000L, minIntervalMs + 950L);
         return grabFresh(timeout, null);
     }
 

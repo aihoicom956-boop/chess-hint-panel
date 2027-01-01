@@ -163,6 +163,10 @@ public class OverlayService extends Service implements
     private int lastSelectedIdx = -1;
     private int lastUserMoveToIdx = -1;
     private boolean waitingForOpponent;
+    private volatile long lastCleanBoardHash;
+    private volatile Rect lastCleanBoardRect;
+    private volatile String predictedAfterOurMoveKey;
+    private volatile String predictedPonderTargetFen;
     private String lastStatus;
     private Vibrator vibrator;
 
@@ -473,7 +477,7 @@ public class OverlayService extends Service implements
         int elo = prefs.elo();
         String style = new String[]{"arrow + rings", "arrow", "rings", "squares"}[Math.min(3, prefs.markerStyle())];
         return "Stockfish " + (elo <= 0 ? "MAX" : elo + " elo") + "  •  "
-                + String.format(Locale.US, "%.1fs", prefs.movetime() / 1000f) + "  •  "
+                + Prefs.formatMovetime(prefs.movetime()) + "  •  "
                 + style + "  •  " + (track == null ? "no position yet"
                 : (track.pos.side == 1 ? "white" : "black") + " to move");
     }
@@ -642,8 +646,10 @@ public class OverlayService extends Service implements
         sb.append("floating windows: ").append(windowCount()).append('\n');
         if (!lastTest.isEmpty()) sb.append("screen test: ").append(lastTest).append('\n');
         sb.append("engine: ").append(s.engine != null && s.engine.isAlive() ? "ready" : "not running")
-                .append("  (MAX locked, ").append(Tune.EngineBudget.threads)
-                .append(" threads, hash ").append(Tune.EngineBudget.hashMb).append(" MB)").append('\n');
+                .append("  (MAX, Ponder ").append(s.engine != null && s.engine.isPondering() ? "active" : "ON")
+                .append(", hits ").append(s.engine != null ? s.engine.ponderHits() : 0)
+                .append(", ").append(Tune.EngineBudget.threads)
+                .append("T, ").append(Tune.EngineBudget.hashMb).append(" MB)").append('\n');
         Rect r = s.prefs.boardRect();
         sb.append("board frame: ").append(r == null ? "not set" : r.toShortString()).append('\n');
         sb.append("position: ").append(s.track == null ? "not tracked" : s.track.pos.fen());
@@ -772,6 +778,14 @@ public class OverlayService extends Service implements
         requestHint(false);
     }
 
+    private void resetFastState() {
+        lastCleanBoardHash = 0L;
+        lastCleanBoardRect = null;
+        predictedAfterOurMoveKey = null;
+        predictedPonderTargetFen = null;
+        if (engine != null) engine.cancelPonder();
+    }
+
     @Override
     public void onAuto() {
         prefs.setAuto(!prefs.auto());
@@ -782,11 +796,14 @@ public class OverlayService extends Service implements
             hintSquareSig = null;
             hintCleanSig = null;
             prevPollSig = null;
+            lastCleanBoardHash = 0L;
+            lastCleanBoardRect = null;
             startAuto();
             if (overlay == null || !overlay.hasHint()) {
                 requestHint(true);
             }
         } else {
+            if (engine != null) engine.cancelPonder();
             startAuto();
             setStatus("Auto off", null);
         }
@@ -813,6 +830,7 @@ public class OverlayService extends Service implements
         hintSquareSig = null;
         prevPollSig = null;
         waitingForOpponent = false;
+        resetFastState();
         if (overlay != null) {
             overlay.clearHint();
             overlay.applyPrefs(prefs);
@@ -831,6 +849,7 @@ public class OverlayService extends Service implements
         hintSquareSig = null;
         prevPollSig = null;
         waitingForOpponent = !prefs.whiteBottom();
+        resetFastState();
         if (overlay != null) overlay.clearHint();
         setStatus("New game", "white to move");
     }
@@ -838,6 +857,7 @@ public class OverlayService extends Service implements
     @Override
     public void onHide() {
         hidePanel();
+        if (engine != null) engine.cancelPonder();
         if (overlay != null) {
             overlay.clearHint();
             overlay.setStatus(null, null);
@@ -957,6 +977,7 @@ public class OverlayService extends Service implements
         lastSelectedIdx = -1;
         lastUserMoveToIdx = -1;
         waitingForOpponent = false;
+        resetFastState();
         if (overlay != null) {
             overlay.clearHint();
             overlay.board = sq;
@@ -1008,6 +1029,7 @@ public class OverlayService extends Service implements
                     lastSelectedIdx = -1;
                     lastUserMoveToIdx = -1;
                     waitingForOpponent = false;
+                    resetFastState();
                     if (overlay != null) { overlay.clearHint(); overlay.board = found; overlay.invalidate(); }
                     if (calib != null) { calib.rect.set(found); calib.invalidate(); }
                     setStatus("Board found", null);
@@ -1076,6 +1098,7 @@ public class OverlayService extends Service implements
         hintSquareSig = null;
         prevPollSig = null;
         waitingForOpponent = false;
+        resetFastState();
         hideEditor();
         String warn = b.validate(whiteBottom);
         if (!warn.isEmpty()) toast("Heads up: " + warn);
@@ -1270,6 +1293,15 @@ public class OverlayService extends Service implements
     // ==================================================================== hint
 
     private void requestHint(final boolean auto) {
+        requestHintInternal(auto, null, null, null);
+    }
+
+    private void requestHintFromAuto(final Vision.Result preRead, final Rect preRect, final int[] preCleanSig) {
+        requestHintInternal(true, preRead, preRect, preCleanSig);
+    }
+
+    private void requestHintInternal(final boolean auto, final Vision.Result preRead,
+                                     final Rect preRect, final int[] preCleanSig) {
         if (busy || destroyed) return;
         final ScreenGrab g = grab;
         final Handler w = worker;
@@ -1282,12 +1314,12 @@ public class OverlayService extends Service implements
         hidePanel();
         if (overlay != null) {
             overlay.setBusy(true);
-            overlay.setCaptureClean(true);
+            if (preRead == null) overlay.setCaptureClean(true);
         }
 
         w.post(() -> {
             try {
-                hintWork(g, auto);
+                hintWork(g, auto, preRead, preRect, preCleanSig);
             } catch (OutOfMemoryError oom) {
                 CrashGuard.record(this, "hint (out of memory)", oom);
                 postSafe(() -> finishBusy("Not enough memory — close some apps and retry"));
@@ -1299,62 +1331,71 @@ public class OverlayService extends Service implements
         });
     }
 
-    private void hintWork(final ScreenGrab g, final boolean auto) {
-        try { Thread.sleep(105); } catch (InterruptedException ignored) { }
-
-        Bitmap bmp = null;
+    private void hintWork(final ScreenGrab g, final boolean auto, final Vision.Result preRead,
+                          final Rect preRect, final int[] preCleanSig) {
         Rect r = null;
         Vision.Result res = null;
         int[] cleanSig = null;
-        try {
+
+        if (preRead != null && preRead.ok && preRect != null) {
+            // Fast path: checkAuto() already captured and classified a clean frame with zero overlays.
+            r = new Rect(preRect);
+            res = preRead;
+            cleanSig = preCleanSig;
+        } else {
+            try { Thread.sleep(105); } catch (InterruptedException ignored) { }
+
+            Bitmap bmp = null;
             try {
-                long freshTimeout = Math.max(2400L, g.minIntervalMs() + 1100L);
-                bmp = auto ? g.grabFresh(freshTimeout, null) : g.grabStable(null);
-            } catch (Throwable ignored) { }
+                try {
+                    long freshTimeout = Math.max(2000L, g.minIntervalMs() + 950L);
+                    bmp = auto ? g.grabFresh(freshTimeout, null) : g.grabStable(null);
+                } catch (Throwable ignored) { }
 
-            postSafe(() -> {
-                if (overlay != null) {
-                    overlay.setCaptureClean(false);
-                }
-            });
+                postSafe(() -> {
+                    if (overlay != null) {
+                        overlay.setCaptureClean(false);
+                    }
+                });
 
-            if (bmp == null) {
-                postSafe(() -> finishBusy("Could not read the screen"));
-                return;
-            }
-            r = prefs.boardRect();
-            if (r != null) {
-                try { res = Vision.read(bmp, r); } catch (Throwable ignored) { res = null; }
-                if (res != null && res.ok) {
-                    prefs.setBoardRect(r);
-                }
-            }
-            if (r == null || res == null || !res.ok) {
-                Rect det = null;
-                try { det = Vision.detect(bmp); } catch (Throwable ignored) { }
-                if (det != null) {
-                    r = det;
-                    try { res = Vision.read(bmp, r); } catch (Throwable t) { res = new Vision.Result(); }
-                    prefs.setBoardRect(r);
-                    final Rect rr = new Rect(r);
-                    postSafe(() -> {
-                        if (overlay != null) {
-                            overlay.board = rr;
-                            overlay.invalidate();
-                        }
-                    });
-                } else if (res == null || !res.ok) {
-                    postSafe(() -> {
-                        finishBusy("No chess board on screen");
-                        if (!auto) toast("Open your chess game, then tap FIT BOARD once");
-                    });
+                if (bmp == null) {
+                    postSafe(() -> finishBusy("Could not read the screen"));
                     return;
                 }
-            }
-            cleanSig = (r != null && res != null && res.ok) ? computeSquareSig(bmp, r) : null;
-        } finally {
-            if (bmp != null && !bmp.isRecycled()) {
-                try { bmp.recycle(); } catch (Throwable ignored) { }
+                r = prefs.boardRect();
+                if (r != null) {
+                    try { res = Vision.read(bmp, r); } catch (Throwable ignored) { res = null; }
+                    if (res != null && res.ok) {
+                        prefs.setBoardRect(r);
+                    }
+                }
+                if (r == null || res == null || !res.ok) {
+                    Rect det = null;
+                    try { det = Vision.detect(bmp); } catch (Throwable ignored) { }
+                    if (det != null) {
+                        r = det;
+                        try { res = Vision.read(bmp, r); } catch (Throwable t) { res = new Vision.Result(); }
+                        prefs.setBoardRect(r);
+                        final Rect rr = new Rect(r);
+                        postSafe(() -> {
+                            if (overlay != null) {
+                                overlay.board = rr;
+                                overlay.invalidate();
+                            }
+                        });
+                    } else if (res == null || !res.ok) {
+                        postSafe(() -> {
+                            finishBusy("No chess board on screen");
+                            if (!auto) toast("Open your chess game, then tap FIT BOARD once");
+                        });
+                        return;
+                    }
+                }
+                cleanSig = (r != null && res != null && res.ok) ? computeSquareSig(bmp, r) : null;
+            } finally {
+                if (bmp != null && !bmp.isRecycled()) {
+                    try { bmp.recycle(); } catch (Throwable ignored) { }
+                }
             }
         }
         if (res == null || !res.ok) {
@@ -1483,12 +1524,13 @@ public class OverlayService extends Service implements
             usePos = Chess.fromBoard(freshGuessed, wb, userSide);
             Chess.sanitize(usePos);
             track.reset(usePos);
-            int retryMs = Math.min(prefs.movetime(), Math.max(400, prefs.movetime() / 2));
+            int retryMs = Math.min(prefs.movetime(), Math.max(120, prefs.movetime() / 2));
             bm = engine.bestMove(usePos.fen(), retryMs, prefs.elo());
             mv = UciEngine.moveOf(bm);
         }
 
         final int depth = engine.depth, cp = engine.scoreCp, mate = engine.mateIn;
+        final String ponderReply = UciEngine.ponderOf(bm);
 
         if (!isVisuallyValidMove(res, usePos, mv, wb, userSide)) {
             mv = null;
@@ -1505,6 +1547,8 @@ public class OverlayService extends Service implements
             postSafe(() -> finishBusy("No legal move found (game over?)"));
             return;
         }
+
+        recordPonderPrediction(usePos, mv, ponderReply);
 
         final int fromIdx = Board.squareFromName(mv.substring(0, 2), wb);
         final int toIdx = Board.squareFromName(mv.substring(2, 4), wb);
@@ -1544,6 +1588,37 @@ public class OverlayService extends Service implements
             buzz();
             finishBusy(null);
         });
+    }
+
+    /**
+     * Caches the expected position after our suggested move + Stockfish's predicted opponent
+     * reply so we can start background pondering immediately once the user moves on screen.
+     */
+    private void recordPonderPrediction(Chess.Pos basePos, String ourMove, String oppReply) {
+        predictedAfterOurMoveKey = null;
+        predictedPonderTargetFen = null;
+        if (basePos == null || ourMove == null || oppReply == null) return;
+        try {
+            Chess.Move m1 = findLegalMove(basePos, ourMove);
+            if (m1 == null) return;
+            Chess.Pos afterUs = basePos.copy();
+            Chess.make(afterUs, m1);
+            Chess.Move m2 = findLegalMove(afterUs, oppReply);
+            if (m2 == null) return;
+            Chess.Pos afterOpp = afterUs.copy();
+            Chess.make(afterOpp, m2);
+            Chess.sanitize(afterOpp);
+            predictedAfterOurMoveKey = UciEngine.fenKey(afterUs.fen());
+            predictedPonderTargetFen = afterOpp.fen();
+        } catch (Throwable ignored) { }
+    }
+
+    private static Chess.Move findLegalMove(Chess.Pos p, String uci) {
+        if (p == null || uci == null) return null;
+        for (Chess.Move m : Chess.legal(p)) {
+            if (uci.equals(m.uci())) return m;
+        }
+        return null;
     }
 
     private static int[] extractTargetIndices(List<Chess.Move> moves, boolean wb) {
@@ -1690,7 +1765,7 @@ public class OverlayService extends Service implements
             if (!busy && grab != null && shouldWatch) {
                 checkAuto();
             }
-            long delay = grab != null ? grab.recommendedPollMs() : 450L;
+            long delay = grab != null ? grab.recommendedPollMs() : 200L;
             main.postDelayed(this, delay);
         }
     };
@@ -1699,12 +1774,34 @@ public class OverlayService extends Service implements
         if (autoRunning || destroyed) return;
         autoRunning = true;
         main.removeCallbacks(autoTick);
-        main.postDelayed(autoTick, 360);
+        main.postDelayed(autoTick, 120);
     }
 
     private void stopAuto() {
         autoRunning = false;
         main.removeCallbacks(autoTick);
+    }
+
+    /** Fast sampled FNV-1a 64-bit RGB hash over the board rect to skip redundant full-board OCR. */
+    private static long boardPixelHash(Bitmap bmp, Rect board) {
+        if (bmp == null || bmp.isRecycled() || board == null) return 0L;
+        int W = bmp.getWidth(), H = bmp.getHeight();
+        int bx = Math.max(0, board.left), by = Math.max(0, board.top);
+        int bw = Math.min(W - bx, board.width()), bh = Math.min(H - by, board.height());
+        if (bw < 64 || bh < 64) return 0L;
+        long h = 0xcbf29ce484222325L;
+        final int n = 18;
+        for (int y = 0; y < n; y++) {
+            int py = Math.min(H - 1, by + (y * 2 + 1) * bh / (n * 2));
+            for (int x = 0; x < n; x++) {
+                int px = Math.min(W - 1, bx + (x * 2 + 1) * bw / (n * 2));
+                int c = bmp.getPixel(px, py) & 0x00F8F8F8; // mask 3 low bits to ignore minor compression noise
+                h ^= (c & 0xFFL); h *= 0x100000001b3L;
+                h ^= ((c >>> 8) & 0xFFL); h *= 0x100000001b3L;
+                h ^= ((c >>> 16) & 0xFFL); h *= 0x100000001b3L;
+            }
+        }
+        return h == 0L ? 1L : h;
     }
 
     /**
@@ -1889,13 +1986,15 @@ public class OverlayService extends Service implements
     }
 
     private void checkAuto() {
-        if (destroyed || grab == null || busy) return;
+        final ScreenGrab g = grab;
+        final Handler w = worker;
+        if (destroyed || g == null || w == null || busy) return;
         busy = true;
-        worker.post(() -> {
+        w.post(() -> {
             Bitmap bmp = null;
             try {
-                long pollTimeout = Math.max(900L, grab.minIntervalMs() + 600L);
-                bmp = grab.grabFresh(pollTimeout, null);
+                long pollTimeout = Math.max(800L, g.minIntervalMs() + 450L);
+                bmp = g.grabFresh(pollTimeout, null);
                 if (bmp == null) {
                     postSafe(() -> busy = false);
                     return;
@@ -1922,47 +2021,59 @@ public class OverlayService extends Service implements
                     return;
                 }
 
+                boolean hintVisible = overlay != null && overlay.hasHint();
+                long curHash = boardPixelHash(bmp, r);
+                if (!hintVisible && waitingForOpponent && lastAutoPattern != null
+                        && curHash != 0L && curHash == lastCleanBoardHash && r.equals(lastCleanBoardRect)) {
+                    // Fast pixel hash match: zero OCR/classification needed while waiting for opponent.
+                    bmp.recycle();
+                    bmp = null;
+                    postSafe(() -> busy = false);
+                    return;
+                }
+
                 int[] curSig = computeSquareSig(bmp, r);
                 if (curSig == null) {
                     bmp.recycle();
+                    bmp = null;
                     postSafe(() -> busy = false);
                     return;
                 }
 
-                // Wait for any piece-sliding animation to settle between two consecutive ticks
-                boolean settled = prevPollSig != null && sigDiffCount(prevPollSig, curSig, 6) == 0;
-                prevPollSig = curSig;
-                if (!settled) {
-                    bmp.recycle();
-                    postSafe(() -> busy = false);
-                    return;
-                }
-
-                boolean hintVisible = overlay != null && overlay.hasHint();
                 if (hintVisible) {
+                    boolean settled = prevPollSig != null && sigDiffCount(prevPollSig, curSig, 6) == 0;
+                    prevPollSig = curSig;
+                    if (!settled) {
+                        bmp.recycle();
+                        bmp = null;
+                        postSafe(() -> busy = false);
+                        return;
+                    }
                     boolean changed = hasBoardOrSelectionChanged(hintCleanSig, hintSquareSig, curSig, hintMask);
                     if (!changed) {
                         if (hintSquareSig == null) {
                             hintSquareSig = curSig;
                         }
                         bmp.recycle();
+                        bmp = null;
                         postSafe(() -> busy = false);
                         return;
                     }
-                    // A piece moved or a new square was selected! Immediately clear the stale hint and grab a clean frame
+                    // A piece moved or a new square was selected! Clear the stale hint and grab a clean frame
                     bmp.recycle();
                     bmp = null;
                     hintSquareSig = null;
                     hintCleanSig = null;
+                    lastCleanBoardHash = 0L;
                     postSafe(() -> {
                         if (overlay != null) {
                             overlay.clearHint();
                             overlay.setCaptureClean(true);
                         }
                     });
-                    try { Thread.sleep(95); } catch (InterruptedException ignored) { }
-                    long cleanTimeout = Math.max(1800L, grab.minIntervalMs() + 900L);
-                    bmp = grab.grabFresh(cleanTimeout, null);
+                    try { Thread.sleep(60); } catch (InterruptedException ignored) { }
+                    long cleanTimeout = Math.max(1500L, g.minIntervalMs() + 700L);
+                    bmp = g.grabFresh(cleanTimeout, null);
                     postSafe(() -> {
                         if (overlay != null) overlay.setCaptureClean(false);
                     });
@@ -1970,7 +2081,11 @@ public class OverlayService extends Service implements
                         postSafe(() -> busy = false);
                         return;
                     }
-                    prevPollSig = computeSquareSig(bmp, r);
+                    curHash = boardPixelHash(bmp, r);
+                    curSig = computeSquareSig(bmp, r);
+                    prevPollSig = curSig;
+                } else {
+                    prevPollSig = curSig;
                 }
 
                 // Now we have a clean frame with no hint arrow on screen
@@ -1983,17 +2098,24 @@ public class OverlayService extends Service implements
                         r = det;
                         res = Vision.read(bmp, r);
                         prefs.setBoardRect(r);
+                        curHash = boardPixelHash(bmp, r);
+                        curSig = computeSquareSig(bmp, r);
                     }
                 }
                 bmp.recycle();
                 bmp = null;
 
                 if (res == null || !res.ok) {
+                    lastCleanBoardHash = 0L;
                     postSafe(() -> busy = false);
                     return;
                 }
+                lastCleanBoardHash = curHash;
+                lastCleanBoardRect = new Rect(r);
                 lastVisionResult = res;
+                final Vision.Result finalRes = res;
                 final Rect snappedRect = new Rect(r);
+                final int[] finalCleanSig = curSig;
                 postSafe(() -> {
                     if (overlay != null) overlay.board = snappedRect;
                 });
@@ -2005,6 +2127,7 @@ public class OverlayService extends Service implements
                     lastAutoPattern = null;
                     lastSelectedIdx = -1;
                     lastUserMoveToIdx = -1;
+                    resetFastState();
                 }
                 boolean wb = prefs.whiteBottom();
                 int userSide = wb ? Chess.WHITE : Chess.BLACK;
@@ -2022,7 +2145,7 @@ public class OverlayService extends Service implements
                     }
                     postSafe(() -> {
                         busy = false;
-                        if (prefs.auto()) requestHint(true);
+                        if (prefs.auto()) requestHintFromAuto(finalRes, snappedRect, finalCleanSig);
                     });
                     return;
                 }
@@ -2037,7 +2160,7 @@ public class OverlayService extends Service implements
                         if (selIdx >= 0 || (prefs.auto() && !waitingForOpponent)) {
                             postSafe(() -> {
                                 busy = false;
-                                requestHint(true);
+                                requestHintFromAuto(finalRes, snappedRect, finalCleanSig);
                             });
                             return;
                         }
@@ -2045,7 +2168,7 @@ public class OverlayService extends Service implements
                     if (prefs.auto() && !waitingForOpponent && (overlay == null || !overlay.hasHint())) {
                         postSafe(() -> {
                             busy = false;
-                            requestHint(true);
+                            requestHintFromAuto(finalRes, snappedRect, finalCleanSig);
                         });
                     } else {
                         postSafe(() -> busy = false);
@@ -2057,6 +2180,9 @@ public class OverlayService extends Service implements
                     // New game or board reset
                     lastSelectedIdx = -1;
                     lastUserMoveToIdx = -1;
+                    if (engine != null) engine.cancelPonder();
+                    predictedAfterOurMoveKey = null;
+                    predictedPonderTargetFen = null;
                     syncTrackerWithVision(res, Chess.WHITE);
                     wb = prefs.whiteBottom();
                     userSide = wb ? Chess.WHITE : Chess.BLACK;
@@ -2067,7 +2193,7 @@ public class OverlayService extends Service implements
                     if (!waitingForOpponent && (prefs.auto() || selIdx >= 0)) {
                         postSafe(() -> {
                             busy = false;
-                            requestHint(true);
+                            requestHintFromAuto(finalRes, snappedRect, finalCleanSig);
                         });
                     } else {
                         postSafe(() -> busy = false);
@@ -2076,11 +2202,23 @@ public class OverlayService extends Service implements
                 }
 
                 if (mover == userSide) {
-                    // User just made their move; clear any hint and wait for opponent's reply
+                    // User just made their move; clear hint, wait for opponent, and ponder predicted reply
                     lastSelectedIdx = -1;
                     syncTrackerWithVision(res, oppSide);
                     lastAutoPattern = res.colorPat.clone();
                     waitingForOpponent = true;
+                    String afterKey = predictedAfterOurMoveKey;
+                    String ponderTarget = predictedPonderTargetFen;
+                    predictedAfterOurMoveKey = null;
+                    predictedPonderTargetFen = null;
+                    if (prefs.auto() && engine != null && engine.isAlive()
+                            && afterKey != null && ponderTarget != null && track != null
+                            && afterKey.equals(UciEngine.fenKey(track.pos.fen()))) {
+                        int maxPonderMs = CleanMediaService.isActive() ? 8000 : 15000;
+                        engine.startPonder(ponderTarget, maxPonderMs);
+                    } else if (engine != null) {
+                        engine.cancelPonder();
+                    }
                     postSafe(() -> {
                         if (overlay != null) overlay.clearHint();
                         busy = false;
@@ -2089,7 +2227,7 @@ public class OverlayService extends Service implements
                 }
 
                 if (mover == oppSide) {
-                    // Opponent just made their move (or user + bot both moved); now it is the user's turn!
+                    // Opponent moved: immediately hand the clean pre-read frame straight to Stockfish!
                     lastSelectedIdx = selIdx;
                     syncTrackerWithVision(res, userSide);
                     lastAutoPattern = res.colorPat.clone();
@@ -2097,7 +2235,7 @@ public class OverlayService extends Service implements
                     postSafe(() -> {
                         busy = false;
                         if (prefs.auto() || selIdx >= 0) {
-                            requestHint(true);
+                            requestHintFromAuto(finalRes, snappedRect, finalCleanSig);
                         }
                     });
                     return;
