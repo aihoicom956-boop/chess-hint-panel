@@ -265,8 +265,8 @@ public class SettingsActivity extends Activity {
 
         // time
         timeRow.removeAllViews();
-        int[] times = {500, 1000, 1500, 3000, 5000};
-        String[] tn = {"0.5s", "1s", "1.5s", "3s", "5s"};
+        int[] times = {500, 1000, 1500, 2000, 3000, 5000};
+        String[] tn = {"0.5s", "1s", "1.5s", "2.0s", "3.0s", "5s"};
         for (int i = 0; i < times.length; i++) {
             final int t = times[i];
             timeRow.addView(Ui.chip(this, tn[i], prefs.movetime() == t, v -> {

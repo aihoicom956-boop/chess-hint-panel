@@ -20,12 +20,14 @@ public class PanelView extends LinearLayout {
         void onNewGame();
         void onHide();
         void onHideBubble();
+        void onRecordToggle();
+        void onLiveToggle();
         void onStop();
     }
 
     private final Context ctx;
     private final Listener l;
-    private TextView moveBtn, autoBtn, sideBtn, headText;
+    private TextView moveBtn, autoBtn, sideBtn, headText, recBtn, liveBtn;
 
     public PanelView(Context c, Listener l) {
         super(c);
@@ -59,6 +61,13 @@ public class PanelView extends LinearLayout {
         r3.addView(tile("FIX PIECES", 0, v -> l.onFix()), tileLpLeft());
         r3.addView(tile("NEW GAME", 0, v -> l.onNewGame()), tileLpRight());
         addView(r3, top());
+
+        LinearLayout rMedia = Ui.row(c);
+        recBtn = tile("\u25CF REC CLEAN", 0, v -> l.onRecordToggle());
+        liveBtn = tile("\u25CF LIVE", 0, v -> l.onLiveToggle());
+        rMedia.addView(recBtn, tileLpLeft());
+        rMedia.addView(liveBtn, tileLpRight());
+        addView(rMedia, top());
 
         LinearLayout r4 = Ui.row(c);
         r4.addView(tile("HIDE MARKS", 0, v -> l.onHide()), tileLpLeft());
@@ -112,5 +121,15 @@ public class PanelView extends LinearLayout {
         autoBtn.setTextColor(prefs.auto() ? Ui.ACCENT : Ui.TEXT);
         sideBtn.setText(prefs.whiteBottom() ? "ME: WHITE" : "ME: BLACK");
         headText.setText(headLine);
+
+        boolean rec = CleanMediaService.isRecording();
+        recBtn.setText(rec ? "\u25A0 STOP REC" : "\u25CF REC CLEAN");
+        recBtn.setTextColor(rec ? 0xFFFF7B8A : Ui.TEXT);
+        recBtn.setBackground(Ui.round(rec ? 0xFF33151E : 0xFF15212C, rec ? 0xFF7D2E41 : 0xFF26374A, ctx, 12));
+
+        boolean live = CleanMediaService.isStreaming();
+        liveBtn.setText(live ? "\u25A0 STOP LIVE" : "\u25CF LIVE");
+        liveBtn.setTextColor(live ? 0xFFFF7B8A : Ui.TEXT);
+        liveBtn.setBackground(Ui.round(live ? 0xFF33151E : 0xFF15212C, live ? 0xFF7D2E41 : 0xFF26374A, ctx, 12));
     }
 }

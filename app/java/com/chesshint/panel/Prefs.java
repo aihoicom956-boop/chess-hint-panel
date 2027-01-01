@@ -91,4 +91,12 @@ public class Prefs {
     public int bubbleSize() { return sp.getInt("bsize", 1); }
     public void setBubbleSize(int s) { sp.edit().putInt("bsize", s).apply(); }
     public float bubbleScale() { return bubbleSize() == 0 ? 0.85f : (bubbleSize() == 2 ? 1.2f : 1f); }
+
+    // ------------------------------------------------------------- TikTok Live (RTMP/RTMPS)
+
+    public String rtmpUrl() { return sp.getString("rtmp_url", "").trim(); }
+    public void setRtmpUrl(String url) { sp.edit().putString("rtmp_url", url == null ? "" : url.trim()).apply(); }
+
+    public String rtmpKey() { return sp.getString("rtmp_key", "").trim(); }
+    public void setRtmpKey(String key) { sp.edit().putString("rtmp_key", key == null ? "" : key.trim()).apply(); }
 }

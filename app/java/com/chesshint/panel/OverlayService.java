@@ -491,6 +491,7 @@ public class OverlayService extends Service implements
         }
         bubble = new BubbleView(this, this);
         bubble.setAuto(prefs.auto());
+        bubble.setMediaActive(CleanMediaService.isRecording() || CleanMediaService.isStreaming());
         bubble.setScaleFactor(prefs.bubbleScale());
         bubble.setCloseButton(true);
         bubbleLp = new WindowManager.LayoutParams(
@@ -693,7 +694,7 @@ public class OverlayService extends Service implements
         int width = dp(238);
         int x = bubbleLp != null ? bubbleLp.x - width - dp(10) : dp(16);
         if (x < dp(6)) x = Math.min(dp(6), Math.max(0, (s.x - width) / 2));
-        int y = bubbleLp != null ? Math.min(bubbleLp.y, s.y - dp(430)) : (int) (s.y * 0.2f);
+        int y = bubbleLp != null ? Math.min(bubbleLp.y, s.y - dp(490)) : (int) (s.y * 0.2f);
         panelLp.x = Math.max(dp(6), x);
         panelLp.y = Math.max(dp(20), y);
     }
@@ -814,6 +815,53 @@ public class OverlayService extends Service implements
         removeWindow(bubble, false);
         bubble = null;
         setStatus("Floating button hidden", "START PANEL in the app brings it back");
+    }
+
+    @Override
+    public void onRecordToggle() {
+        hidePanel();
+        if (CleanMediaService.isRecording()) {
+            CleanMediaService.stop(this);
+            setStatus("Clean recording stopped", null);
+        } else if (CleanMediaService.isStreaming()) {
+            toast("Stop TikTok Live before starting a recording");
+        } else {
+            MediaConsentActivity.launch(this, CleanMediaService.MODE_RECORD);
+        }
+    }
+
+    @Override
+    public void onLiveToggle() {
+        hidePanel();
+        if (CleanMediaService.isStreaming()) {
+            CleanMediaService.stop(this);
+            setStatus("TikTok Live stopped", null);
+        } else if (CleanMediaService.isRecording()) {
+            toast("Stop recording before starting TikTok Live");
+        } else {
+            String err = RtmpClient.validateConfig(prefs.rtmpUrl(), prefs.rtmpKey());
+            if (!err.isEmpty()) {
+                toast(err);
+                try {
+                    startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } catch (Throwable ignored) { }
+                return;
+            }
+            MediaConsentActivity.launch(this, CleanMediaService.MODE_LIVE);
+        }
+    }
+
+    public static void mediaStateChanged() {
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.postSafe(() -> {
+            if (s.bubble != null) {
+                s.bubble.setMediaActive(CleanMediaService.isRecording() || CleanMediaService.isStreaming());
+            }
+            if (s.panel != null) {
+                s.panel.refresh(s.prefs, s.configLine());
+            }
+        });
     }
 
     @Override

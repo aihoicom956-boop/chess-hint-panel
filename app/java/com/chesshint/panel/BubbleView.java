@@ -28,6 +28,7 @@ public class BubbleView extends View {
     private float lastX, lastY, downX, downY;
     private boolean moved, longFired;
     private boolean auto;
+    private boolean mediaActive;
     /** the little ✕ in the corner: one tap and the whole panel is gone */
     private boolean closeButton;
     private final Runnable longPress = () -> {
@@ -47,6 +48,8 @@ public class BubbleView extends View {
     private float scaleFactor = 1f;
 
     public void setAuto(boolean a) { auto = a; invalidate(); }
+
+    public void setMediaActive(boolean active) { mediaActive = active; invalidate(); }
 
     public void setCloseButton(boolean b) { closeButton = b; invalidate(); }
 
@@ -74,7 +77,7 @@ public class BubbleView extends View {
 
         // glow
         p.setStyle(Paint.Style.FILL);
-        p.setColor(0x3300E676);
+        p.setColor(mediaActive ? 0x33FF5C6C : 0x3300E676);
         c.drawCircle(r, r, r, p);
 
         p.setColor(0xF00B1B2A);
@@ -92,6 +95,16 @@ public class BubbleView extends View {
         t.setTextSize(dp * 9f);
         t.setColor(auto ? 0xFF00E676 : 0xFFFFD400);
         c.drawText("HINT", r, h - dp * 6f, t);
+
+        if (mediaActive) {
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xFFFF3B5C);
+            c.drawCircle(dp * 6.5f, dp * 6.5f, dp * 5.2f, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(dp * 1.3f);
+            p.setColor(0xFFFFFFFF);
+            c.drawCircle(dp * 6.5f, dp * 6.5f, dp * 5.2f, p);
+        }
 
         if (closeButton) {
             p.setStyle(Paint.Style.FILL);

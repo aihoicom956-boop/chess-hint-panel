@@ -10,30 +10,51 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.Locale;
+
 /**
  * Home screen. Compact top navigation bar (no app title clutter), permission status card,
- * primary START/STOP action, quick board tools, and live diagnostics.
+ * primary START/STOP action, Clean Recording (1080p60 single-app MP4), TikTok Live (RTMP/RTMPS),
+ * quick board tools, and live diagnostics.
  */
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements CleanMediaService.StateListener {
 
     private static final int REQ_NOTIF = 1002;
 
     private Prefs prefs;
     private TextView statusDot, statusText, statusSub, actionBtn, summary, diagText, problemText;
+    private TextView recStatusText, recBtn, liveStatusText, liveBtn, keyToggleBtn;
+    private EditText rtmpUrlInput, rtmpKeyInput;
+    private boolean keyVisible;
     private LinearLayout problemCard;
     private boolean problemDismissed;
     private LinearLayout overlayRow, captureRow;
     private TextView captureSub;
     private boolean captureGranted;
+
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mediaTick = new Runnable() {
+        @Override
+        public void run() {
+            refreshMediaCards();
+            if (CleanMediaService.isRecording() || CleanMediaService.isStreaming()) {
+                uiHandler.postDelayed(this, 1000);
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle b) {
@@ -54,9 +75,31 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         starting = false;
+        CleanMediaService.setStateListener(this);
         try { OverlayService.cleanStrays(this); } catch (Throwable ignored) { }
         captureGranted = ScreenCaptureService.isConnected();
         refresh();
+        uiHandler.removeCallbacks(mediaTick);
+        if (CleanMediaService.isRecording() || CleanMediaService.isStreaming()) {
+            uiHandler.postDelayed(mediaTick, 1000);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        CleanMediaService.setStateListener(null);
+        uiHandler.removeCallbacks(mediaTick);
+        saveRtmpInputsQuietly();
+        super.onPause();
+    }
+
+    @Override
+    public void onMediaStateChanged() {
+        refreshMediaCards();
+        uiHandler.removeCallbacks(mediaTick);
+        if (CleanMediaService.isRecording() || CleanMediaService.isStreaming()) {
+            uiHandler.postDelayed(mediaTick, 1000);
+        }
     }
 
     // ------------------------------------------------------------------ UI
@@ -138,6 +181,59 @@ public class MainActivity extends Activity {
         problemCard.addView(pr2, Ui.lpTop(this, 0, 8));
         problemCard.setVisibility(View.GONE);
         root.addView(problemCard, Ui.lpTop(this, 0, 12));
+
+        // ---- clean screen recorder card (Android 14/15 single-app picker, 1080p60 MP4)
+        LinearLayout recCard = Ui.card(this);
+        recCard.addView(Ui.sectionTitle(this, "CLEAN RECORDING"));
+        recStatusText = Ui.text(this,
+                "Records ONLY the selected chess app (1080p • 60fps MP4) to Movies/ChessHintPanel — hides all overlay arrows & controls.",
+                11.5f, Ui.TEXT_DIM, false);
+        recStatusText.setLineSpacing(Ui.dp(this, 2), 1f);
+        recCard.addView(recStatusText, Ui.lpTop(this, 0, 2));
+        recBtn = Ui.primaryButton(this, "\u25CF  RECORD CLEAN VIDEO", Ui.ACCENT2, 0xFF06121F, v -> onRecordToggle());
+        recCard.addView(recBtn, Ui.lpTop(this, 0, 10));
+        root.addView(recCard, Ui.lpTop(this, 0, 12));
+
+        // ---- TikTok Live (RTMP / RTMPS) card
+        LinearLayout liveCard = Ui.card(this);
+        liveCard.addView(Ui.sectionTitle(this, "TIKTOK LIVE (RTMP)"));
+        liveCard.addView(Ui.text(this, "Streams the clean single-app chess feed (no overlays) to your RTMP/RTMPS server.",
+                11.5f, Ui.TEXT_DIM, false), Ui.lpTop(this, 0, 2));
+
+        liveCard.addView(Ui.text(this, "RTMP Server URL", 11.5f, Ui.TEXT_DIM, true), Ui.lpTop(this, 0, 10));
+        rtmpUrlInput = makeInput("rtmps://push-rtmp-.../game/", false);
+        rtmpUrlInput.setText(prefs.rtmpUrl());
+        rtmpUrlInput.addTextChangedListener(new SimpleSaveWatcher(() -> prefs.setRtmpUrl(textOf(rtmpUrlInput))));
+        liveCard.addView(rtmpUrlInput, Ui.lpTop(this, 0, 4));
+
+        liveCard.addView(Ui.text(this, "Stream Key", 11.5f, Ui.TEXT_DIM, true), Ui.lpTop(this, 0, 8));
+        LinearLayout keyRow = Ui.row(this);
+        rtmpKeyInput = makeInput("stream-xxxx?...", true);
+        rtmpKeyInput.setText(prefs.rtmpKey());
+        rtmpKeyInput.addTextChangedListener(new SimpleSaveWatcher(() -> prefs.setRtmpKey(textOf(rtmpKeyInput))));
+        keyRow.addView(rtmpKeyInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        keyToggleBtn = Ui.ghostButton(this, "Show", v -> toggleKeyVisibility());
+        LinearLayout.LayoutParams ktp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ktp.leftMargin = Ui.dp(this, 6);
+        keyRow.addView(keyToggleBtn, ktp);
+        liveCard.addView(keyRow, Ui.lpTop(this, 0, 4));
+
+        liveStatusText = Ui.text(this, "Offline — saved locally on device", 11.5f, Ui.TEXT_DIM, false);
+        liveCard.addView(liveStatusText, Ui.lpTop(this, 0, 8));
+
+        LinearLayout liveActions = Ui.row(this);
+        liveBtn = Ui.primaryButton(this, "\u25CF  START TIKTOK LIVE", 0xFFFF2C55, 0xFFFFFFFF, v -> onLiveToggle());
+        LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lbp.rightMargin = Ui.dp(this, 6);
+        liveActions.addView(liveBtn, lbp);
+        liveActions.addView(Ui.ghostButton(this, "Save", v -> {
+            saveRtmpInputsQuietly();
+            String err = RtmpClient.validateConfig(prefs.rtmpUrl(), prefs.rtmpKey());
+            toast(err.isEmpty() ? "TikTok Live settings saved" : err);
+        }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        liveCard.addView(liveActions, Ui.lpTop(this, 0, 10));
+        root.addView(liveCard, Ui.lpTop(this, 0, 12));
 
         // ---- shortcuts
         LinearLayout quick = Ui.card(this);
@@ -223,14 +319,48 @@ public class MainActivity extends Activity {
         LinearLayout how = Ui.card(this);
         how.addView(Ui.sectionTitle(this, "HOW TO USE"));
         how.addView(Ui.text(this, "1.  Allow \"Display over other apps\" and enable \"Chess Hint Panel Screen Reader\" in Accessibility settings.\n"
-                + "2.  Press START PANEL — works alongside screen recorders like XRecorder without conflict.\n"
-                + "3.  Open your chess game — your pieces must be at the BOTTOM (use ME: WHITE/BLACK in the ♞ panel if not).\n"
-                + "4.  Tap the floating ♞ → SHOW MY MOVE (or keep AUTO: ON). Select any piece on the board to see its legal moves.\n"
+                + "2.  Press START PANEL — board reading runs via Accessibility so it never conflicts with recording or live streaming.\n"
+                + "3.  For clean video or TikTok Live, tap RECORD CLEAN VIDEO or START TIKTOK LIVE, then choose \"A single app\" → your chess app.\n"
+                + "4.  Tap the floating ♞ → SHOW MY MOVE (or keep AUTO: ON), or start/stop recording & live right from the ♞ menu.\n"
                 + "5.  Tap the red ✕ on the ♞ bubble (or ✖ STOP & CLOSE inside the panel) to close it anytime.",
                 12.5f, Ui.TEXT_DIM, false), Ui.lpTop(this, 0, 6));
         root.addView(how, Ui.lpTop(this, 0, 12));
 
         return sv;
+    }
+
+    private EditText makeInput(String hint, boolean password) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setHintTextColor(0xFF5D7085);
+        et.setTextColor(Ui.TEXT);
+        et.setTextSize(12.5f);
+        et.setSingleLine(true);
+        et.setInputType(password
+                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI));
+        et.setBackground(Ui.round(0xFF0E1721, Ui.CARD_BORDER, this, 10));
+        et.setPadding(Ui.dp(this, 10), Ui.dp(this, 9), Ui.dp(this, 10), Ui.dp(this, 9));
+        return et;
+    }
+
+    private void toggleKeyVisibility() {
+        keyVisible = !keyVisible;
+        int sel = rtmpKeyInput.getSelectionEnd();
+        rtmpKeyInput.setInputType(keyVisible
+                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
+        if (sel >= 0) rtmpKeyInput.setSelection(Math.min(sel, rtmpKeyInput.length()));
+        keyToggleBtn.setText(keyVisible ? "Hide" : "Show");
+    }
+
+    private void saveRtmpInputsQuietly() {
+        if (rtmpUrlInput != null) prefs.setRtmpUrl(textOf(rtmpUrlInput));
+        if (rtmpKeyInput != null) prefs.setRtmpKey(textOf(rtmpKeyInput));
+    }
+
+    private static String textOf(EditText et) {
+        return et == null || et.getText() == null ? "" : et.getText().toString().trim();
     }
 
     private LinearLayout.LayoutParams weightLeft() {
@@ -277,6 +407,38 @@ public class MainActivity extends Activity {
             return;
         }
         startPanel();
+    }
+
+    private void onRecordToggle() {
+        if (CleanMediaService.isRecording()) {
+            CleanMediaService.stop(this);
+            refreshMediaCards();
+            return;
+        }
+        if (CleanMediaService.isStreaming()) {
+            toast("Stop TikTok Live before starting a recording");
+            return;
+        }
+        MediaConsentActivity.launch(this, CleanMediaService.MODE_RECORD);
+    }
+
+    private void onLiveToggle() {
+        saveRtmpInputsQuietly();
+        if (CleanMediaService.isStreaming()) {
+            CleanMediaService.stop(this);
+            refreshMediaCards();
+            return;
+        }
+        if (CleanMediaService.isRecording()) {
+            toast("Stop recording before starting TikTok Live");
+            return;
+        }
+        String err = RtmpClient.validateConfig(prefs.rtmpUrl(), prefs.rtmpKey());
+        if (!err.isEmpty()) {
+            toast(err);
+            return;
+        }
+        MediaConsentActivity.launch(this, CleanMediaService.MODE_LIVE);
     }
 
     private void retryScreenReading() {
@@ -343,7 +505,7 @@ public class MainActivity extends Activity {
     private void showAccessibilityDialog() {
         String msg = "Enable \"Chess Hint Panel Screen Reader\" in Accessibility settings so the app can take "
                 + "offline screenshots of the chess board.\n\n"
-                + "Unlike MediaProjection, this works alongside screen recorders (such as XRecorder) on Android 15 "
+                + "Unlike MediaProjection, this works alongside screen recorders and TikTok Live on Android 15 "
                 + "without stopping either app. No UI events or text are read, and nothing leaves your device."
                 + (Build.VERSION.SDK_INT >= 33
                     ? "\n\nTip (Android 13+): if the switch is grayed out as a restricted setting, tap App info → ⋮ → Allow restricted settings first."
@@ -389,6 +551,67 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void refreshMediaCards() {
+        if (recBtn == null || liveBtn == null) return;
+        boolean rec = CleanMediaService.isRecording();
+        boolean live = CleanMediaService.isStreaming();
+        boolean conn = CleanMediaService.isConnecting();
+        String err = CleanMediaService.lastError();
+        int errMode = CleanMediaService.lastErrorMode();
+
+        if (rec) {
+            recBtn.setText("\u25A0  STOP RECORDING  (" + formatElapsed(CleanMediaService.elapsedMs()) + ")");
+            recBtn.setBackground(Ui.round(0xFF2A1620, 0, this, 14));
+            recBtn.setTextColor(0xFFFF7B8A);
+            recStatusText.setText(CleanMediaService.statusText());
+            recStatusText.setTextColor(Ui.ACCENT);
+        } else {
+            recBtn.setText("\u25CF  RECORD CLEAN VIDEO");
+            recBtn.setBackground(Ui.round(Ui.ACCENT2, 0, this, 14));
+            recBtn.setTextColor(0xFF06121F);
+            if (!err.isEmpty() && errMode == CleanMediaService.MODE_RECORD) {
+                recStatusText.setText(err);
+                recStatusText.setTextColor(0xFFFF8A99);
+            } else {
+                recStatusText.setText(
+                        "Records ONLY the selected chess app (1080p • 60fps MP4) to Movies/ChessHintPanel — hides all overlay arrows & controls.");
+                recStatusText.setTextColor(Ui.TEXT_DIM);
+            }
+        }
+
+        if (live) {
+            liveBtn.setText(conn
+                    ? "CANCEL CONNECTING…"
+                    : "\u25A0  STOP TIKTOK LIVE  (" + formatElapsed(CleanMediaService.elapsedMs()) + ")");
+            liveBtn.setBackground(Ui.round(0xFF2A1620, 0, this, 14));
+            liveBtn.setTextColor(0xFFFF7B8A);
+            liveStatusText.setText(CleanMediaService.statusText());
+            liveStatusText.setTextColor(conn ? 0xFFFFD400 : Ui.ACCENT);
+        } else {
+            liveBtn.setText("\u25CF  START TIKTOK LIVE");
+            liveBtn.setBackground(Ui.round(0xFFFF2C55, 0, this, 14));
+            liveBtn.setTextColor(0xFFFFFFFF);
+            if (!err.isEmpty() && errMode == CleanMediaService.MODE_LIVE) {
+                liveStatusText.setText(err);
+                liveStatusText.setTextColor(0xFFFF8A99);
+            } else {
+                liveStatusText.setText(prefs.rtmpUrl().isEmpty() || prefs.rtmpKey().isEmpty()
+                        ? "Offline — enter Server URL & Stream Key above"
+                        : "Ready — settings saved locally on device");
+                liveStatusText.setTextColor(Ui.TEXT_DIM);
+            }
+        }
+    }
+
+    private static String formatElapsed(long ms) {
+        long sec = ms / 1000L;
+        long h = sec / 3600L;
+        long m = (sec % 3600L) / 60L;
+        long s = sec % 60L;
+        if (h > 0) return String.format(Locale.US, "%d:%02d:%02d", h, m, s);
+        return String.format(Locale.US, "%02d:%02d", m, s);
+    }
+
     private void refresh() {
         boolean overlay = Settings.canDrawOverlays(this);
         boolean isStarting = OverlayService.isStarting();
@@ -424,6 +647,8 @@ public class MainActivity extends Activity {
         actionBtn.setBackground(Ui.round((running || isStarting) ? 0xFF2A1620 : Ui.ACCENT, 0, this, 14));
         actionBtn.setTextColor((running || isStarting) ? 0xFFFF7B8A : 0xFF06210F);
 
+        refreshMediaCards();
+
         if (diagText != null) {
             String info = "accessibility: "
                     + (a11yConnected ? "connected" : (a11yEnabled ? "enabled (binding…)" : "not enabled"))
@@ -440,10 +665,10 @@ public class MainActivity extends Activity {
         if (show) problemText.setText(problem);
 
         String styleName = new String[]{"Arrow + rings", "Arrow only", "Rings only", "Squares"}[Math.min(3, prefs.markerStyle())];
-        String strength = prefs.elo() <= 0 ? "MAX (superhuman)" : prefs.elo() + " elo";
+        String strength = prefs.elo() <= 0 ? "MAX (3400+)" : prefs.elo() + " elo";
         String fen = OverlayService.currentFen();
         summary.setText("Marks: " + styleName + "  •  " + Markers.PALETTE_NAME[prefs.palette()] + "\n"
-                + "Strength: " + strength + "  •  " + (prefs.movetime() / 1000f) + "s per hint\n"
+                + "Strength: " + strength + "  •  " + String.format(Locale.US, "%.1fs", prefs.movetime() / 1000f) + " per hint\n"
                 + "Me: " + (prefs.whiteBottom() ? "white at the bottom" : "black at the bottom")
                 + "  •  Auto: " + (prefs.auto() ? "on" : "off") + "\n"
                 + (fen == null ? "Position: not tracked yet" : "Position: " + fen));
@@ -474,4 +699,15 @@ public class MainActivity extends Activity {
     }
 
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+    private static final class SimpleSaveWatcher implements TextWatcher {
+        private final Runnable onSave;
+        SimpleSaveWatcher(Runnable onSave) { this.onSave = onSave; }
+        @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+        @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+        @Override public void afterTextChanged(Editable s) {
+            try { onSave.run(); } catch (Throwable ignored) { }
+        }
+    }
 }
+
