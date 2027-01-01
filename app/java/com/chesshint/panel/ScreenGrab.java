@@ -1,73 +1,88 @@
 package com.chesshint.panel;
 
+import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.ColorSpace;
 import android.graphics.Matrix;
-import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
-import android.hardware.display.DisplayManager;
-import android.hardware.display.VirtualDisplay;
-import android.media.Image;
-import android.media.ImageReader;
-import android.media.projection.MediaProjection;
+import android.hardware.HardwareBuffer;
 import android.os.Build;
-import android.os.Handler;
-import android.os.HandlerThread;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.WindowManager;
 
-import java.nio.ByteBuffer;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Grabs frames of the phone screen (MediaProjection -> VirtualDisplay -> ImageReader).
+ * Grabs frames of the phone screen via {@link ScreenCaptureService} (AccessibilityService.takeScreenshot(),
+ * Android 11+ / API 30+).
  *
- * Key guarantees (v1.8):
- *  1) ImageReader listener runs on dedicated "chesshint-frames" HandlerThread, never on the hint
- *     worker thread, and ONLY swaps the lightweight Image reference `pending` (0 bytes allocated
- *     during 60 fps idle screen updates!).
- *  2) Pixel decoding into a Bitmap only happens on demand inside grab(), using an 8 KB row buffer
- *     when rowStride > width*4 so 1080p/720p gralloc buffers never throw "Buffer not large enough
- *     for pixels" or exhaust heap memory.
- *  3) Caches the most recent decoded Bitmap (lastBitmap) so static chess boards always return a
- *     valid screenshot even when SurfaceFlinger stops emitting new frames.
+ * Unlike MediaProjection, takeScreenshot() does not conflict with screen recorders such as XRecorder
+ * on Android 15. It handles:
+ *  1) Safe HardwareBuffer -> software ARGB_8888 Bitmap conversion (always closing HardwareBuffer
+ *     and recycling the temporary hardware-backed wrapper bitmap).
+ *  2) Adaptive rate-limit pacing for ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT across Android 11–15
+ *     (AOSP limits calls to ~1000 ms on API 30–32 and ~333 ms on API 33+; OEM skins may vary).
+ *  3) Caching the last decoded Bitmap for diagnostics and read-only lookups.
  */
 public class ScreenGrab {
 
+    private static final int ERROR_SECURE_WINDOW = 6; // AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW (API 34+)
+
     private final Context ctx;
-    private final MediaProjection projection;
+    private final ExecutorService captureExec;
+    private final Object lock = new Object();
+    private final Object captureLock = new Object();
 
-    private VirtualDisplay vd;
-    private ImageReader reader;
-    private HandlerThread grabThread;
-    private Handler grabHandler;
-
-    private Image pending;
     private Bitmap lastBitmap;
     private long frameSeq = 0;
-    private final Object lock = new Object();
 
-    private int w, h, dpi;
     private volatile boolean dead = false;
     private volatile String lastError = "";
     private volatile int frames = 0;
     private volatile long lastFrameAt = 0;
     private volatile long lastBlackAt = 0;
+    private volatile long lastAttemptAt = 0;
+    private volatile long minIntervalMs;
 
-    public ScreenGrab(Context ctx, MediaProjection projection, Handler unusedWorker) {
+    public ScreenGrab(Context ctx) {
         this.ctx = ctx.getApplicationContext();
-        this.projection = projection;
-        frameHandler();
+        this.minIntervalMs = Build.VERSION.SDK_INT >= 33 ? 400L : 1050L;
+        this.captureExec = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "chesshint-shots");
+            t.setDaemon(true);
+            return t;
+        });
     }
 
-    private synchronized Handler frameHandler() {
-        if (grabHandler == null) {
-            grabThread = new HandlerThread("chesshint-frames");
-            grabThread.start();
-            grabHandler = new Handler(grabThread.getLooper());
+    public boolean init() {
+        if (dead) return false;
+        if (Build.VERSION.SDK_INT < 30) {
+            lastError = "Android 11 (API 30) or higher is required for Accessibility screenshots";
+            return false;
         }
-        return grabHandler;
+        if (!ScreenCaptureService.isConnected()) {
+            lastError = "Accessibility screen reading service is not enabled";
+            return false;
+        }
+        lastError = "";
+        CrashGuard.step(ctx, "ScreenGrab init OK (AccessibilityService.takeScreenshot, interval=" + minIntervalMs + "ms)");
+        return true;
+    }
+
+    /** Current adaptive minimum interval between takeScreenshot() calls (ms). */
+    public long minIntervalMs() {
+        return minIntervalMs;
+    }
+
+    /** Recommended polling interval for Auto Mode so background reads avoid rate-limit errors. */
+    public long recommendedPollMs() {
+        return Math.max(450L, minIntervalMs + 60L);
     }
 
     /** ms since the last frame arrived, or -1 if none yet */
@@ -76,24 +91,34 @@ public class ScreenGrab {
         return t == 0 ? -1 : System.currentTimeMillis() - t;
     }
 
-    /** true when the frames we get are a flat, mostly dark surface (protected content / dead display) */
+    /** true when the most recent screenshot was flat/blank or rejected as FLAG_SECURE */
     public boolean lastFrameLookedBlank() {
         return lastBlackAt != 0 && lastBlackAt >= lastFrameAt;
     }
 
+    public String lastError() { return lastError; }
+
+    public int frameCount() { return frames; }
+
+    /** No-op retained for compatibility with display orientation changes (takeScreenshot queries live display). */
+    public void refresh() { }
+
     private void checkBlank(Bitmap b) {
         try {
             int n = 12, sum = 0, sumSq = 0, count = 0, min = 255, max = 0;
-            for (int y = 0; y < n; y++)
+            for (int y = 0; y < n; y++) {
                 for (int x = 0; x < n; x++) {
                     int px = Math.min(b.getWidth() - 1, (x + 1) * b.getWidth() / (n + 1));
                     int py = Math.min(b.getHeight() - 1, (y + 1) * b.getHeight() / (n + 1));
                     int c = b.getPixel(px, py);
                     int lum = (((c >> 16) & 255) * 30 + ((c >> 8) & 255) * 59 + (c & 255) * 11) / 100;
-                    sum += lum; sumSq += lum * lum; count++;
+                    sum += lum;
+                    sumSq += lum * lum;
+                    count++;
                     if (lum < min) min = lum;
                     if (lum > max) max = lum;
                 }
+            }
             double mean = sum / (double) count;
             double var = sumSq / (double) count - mean * mean;
             if (max - min < 10 && var < 12) lastBlackAt = System.currentTimeMillis();
@@ -122,240 +147,28 @@ public class ScreenGrab {
         return p;
     }
 
-    public String lastError() { return lastError; }
-
-    private void attachReaderListener(ImageReader r, Handler fh) {
-        r.setOnImageAvailableListener(ir -> {
-            if (dead) return;
-            Image im = null;
-            try {
-                im = ir.acquireLatestImage();
-            } catch (Throwable t) {
-                synchronized (lock) {
-                    if (pending != null) {
-                        try { pending.close(); } catch (Throwable ignored) { }
-                        pending = null;
-                    }
-                }
-                try { im = ir.acquireNextImage(); } catch (Throwable ignored) { }
-            }
-            if (im != null) {
-                synchronized (lock) {
-                    if (dead) {
-                        try { im.close(); } catch (Throwable ignored) { }
-                        return;
-                    }
-                    if (pending != null) {
-                        try { pending.close(); } catch (Throwable ignored) { }
-                    }
-                    pending = im;
-                    lastFrameAt = System.currentTimeMillis();
-                    frameSeq++;
-                    lock.notifyAll();
-                }
-            }
-        }, fh);
-    }
-
-    /** Starts the virtual display; can be called on main thread right after getMediaProjection. */
-    public synchronized boolean init() {
-        if (dead) return false;
-        Handler fh = frameHandler();
-        int[] flagOptions = new int[]{
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
-        };
-        for (int attempt = 0; attempt < flagOptions.length; attempt++) {
-            try {
-                Point p = realSize();
-                DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
-                w = p.x;
-                h = p.y;
-                dpi = dm.densityDpi;
-                reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4);
-                attachReaderListener(reader, fh);
-                vd = projection.createVirtualDisplay(
-                        "chesshint",
-                        w,
-                        h,
-                        dpi,
-                        flagOptions[attempt],
-                        reader.getSurface(),
-                        null,
-                        fh);
-                if (vd != null) {
-                    lastError = "";
-                    CrashGuard.step(ctx, "createVirtualDisplay OK " + w + "x" + h + "@" + dpi + " flags=" + flagOptions[attempt]);
-                    return true;
-                }
-                lastError = "virtual display was refused";
-            } catch (Throwable t) {
-                lastError = t.getClass().getSimpleName() + (t.getMessage() == null ? "" : ": " + t.getMessage());
-                CrashGuard.step(ctx, "createVirtualDisplay err attempt " + attempt + ": " + lastError);
-                if (Build.VERSION.SDK_INT >= 34) {
-                    releaseDisplay();
-                    break;
-                }
-            }
-            releaseDisplay();
-            try { Thread.sleep(150); } catch (InterruptedException ignored) { }
-        }
-        return false;
-    }
-
-    /** Resize existing virtual display if screen orientation/size changed (safe on Android 14+). */
-    public synchronized void refresh() {
-        if (dead) return;
-        Point p = realSize();
-        if (p.x > 0 && p.y > 0 && (p.x != w || p.y != h)) {
-            w = p.x;
-            h = p.y;
-            try {
-                Handler fh = frameHandler();
-                synchronized (lock) {
-                    if (pending != null) {
-                        try { pending.close(); } catch (Throwable ignored) { }
-                        pending = null;
-                    }
-                }
-                ImageReader oldReader = reader;
-                ImageReader newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4);
-                attachReaderListener(newReader, fh);
-                reader = newReader;
-                if (vd != null) {
-                    vd.resize(w, h, dpi);
-                    vd.setSurface(newReader.getSurface());
-                }
-                if (oldReader != null) {
-                    try { oldReader.close(); } catch (Throwable ignored) { }
-                }
-            } catch (Throwable ignored) { }
+    private static String describeError(int code) {
+        switch (code) {
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR:
+                return "internal screenshot error";
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS:
+                return "accessibility screenshot permission missing";
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT:
+                return "screenshot rate-limited by Android";
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY:
+                return "invalid display";
+            case AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_WINDOW:
+                return "invalid window";
+            case ERROR_SECURE_WINDOW:
+                return "screen content is protected (FLAG_SECURE)";
+            default:
+                return "screenshot error code " + code;
         }
     }
 
-    private synchronized void releaseDisplay() {
-        synchronized (lock) {
-            if (pending != null) {
-                try { pending.close(); } catch (Throwable ignored) { }
-                pending = null;
-            }
-        }
-        try { if (vd != null) vd.release(); } catch (Throwable ignored) { }
-        vd = null;
-        try { if (reader != null) reader.close(); } catch (Throwable ignored) { }
-        reader = null;
-    }
-
-    /** Decodes an Image into a Bitmap safely on demand, handling rowStride padding without 10MB temp buffers. */
-    private Bitmap decodeImage(Image im) {
-        Image.Plane[] planes = im.getPlanes();
-        if (planes == null || planes.length == 0) return null;
-        Image.Plane plane = planes[0];
-        ByteBuffer buf = plane.getBuffer();
-        if (buf == null) return null;
-        int width = im.getWidth();
-        int height = im.getHeight();
-        if (width <= 0 || height <= 0) return null;
-        int rowStride = plane.getRowStride();
-        int pixelStride = plane.getPixelStride();
-
-        Bitmap bmp;
-        buf.rewind();
-        int bmpW = pixelStride > 0 ? (rowStride / pixelStride) : width;
-        if (pixelStride == 4 && (rowStride % 4 == 0) && buf.remaining() >= bmpW * height * 4) {
-            Bitmap raw = Bitmap.createBitmap(bmpW, height, Bitmap.Config.ARGB_8888);
-            raw.copyPixelsFromBuffer(buf);
-            if (bmpW != width) {
-                bmp = Bitmap.createBitmap(raw, 0, 0, width, height);
-                raw.recycle();
-            } else {
-                bmp = raw;
-            }
-        } else {
-            // Safe row-by-row decode using only an 8 KB row buffer (handles missing last-row stride padding)
-            bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-            int[] rowPixels = new int[width];
-            byte[] rowBytes = new byte[width * pixelStride];
-            int limit = buf.limit();
-            for (int y = 0; y < height; y++) {
-                int rowStart = y * rowStride;
-                if (rowStart >= limit) break;
-                int avail = Math.min(rowBytes.length, limit - rowStart);
-                buf.position(rowStart);
-                buf.get(rowBytes, 0, avail);
-                int maxX = avail / pixelStride;
-                for (int x = 0; x < maxX; x++) {
-                    int off = x * pixelStride;
-                    int r = rowBytes[off] & 0xFF;
-                    int g = rowBytes[off + 1] & 0xFF;
-                    int b = rowBytes[off + 2] & 0xFF;
-                    int a = rowBytes[off + 3] & 0xFF;
-                    rowPixels[x] = (a << 24) | (r << 16) | (g << 8) | b;
-                }
-                bmp.setPixels(rowPixels, 0, width, 0, y, maxX, 1);
-            }
-        }
-
-        Point p = realSize();
-        if (bmp.getWidth() == p.y && bmp.getHeight() == p.x && p.x != p.y) {
-            Matrix m = new Matrix();
-            m.postRotate(90);
-            try {
-                Bitmap r = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
-                if (r != bmp) bmp.recycle();
-                return r;
-            } catch (Throwable ignored) { }
-        }
-        return bmp;
-    }
-
-    /**
-     * Decodes any newly arrived Image in `pending` (or polls ImageReader directly), updates
-     * `lastBitmap`, and returns a copy of `lastBitmap` (caller may safely recycle it).
-     */
+    /** Returns a copy of the most recently captured frame, or null if none exists yet. */
     public Bitmap grab() {
         if (dead) return null;
-        Image im = null;
-        synchronized (lock) {
-            if (pending != null) {
-                im = pending;
-                pending = null;
-            }
-        }
-        if (im == null) {
-            try {
-                ImageReader r = reader;
-                if (r != null) {
-                    im = r.acquireLatestImage();
-                    if (im != null) {
-                        synchronized (lock) {
-                            lastFrameAt = System.currentTimeMillis();
-                            frameSeq++;
-                        }
-                    }
-                }
-            } catch (Throwable ignored) { }
-        }
-        if (im != null) {
-            try {
-                Bitmap decoded = decodeImage(im);
-                if (decoded != null) {
-                    frames++;
-                    checkBlank(decoded);
-                    synchronized (lock) {
-                        if (lastBitmap != null && lastBitmap != decoded) {
-                            lastBitmap.recycle();
-                        }
-                        lastBitmap = decoded;
-                    }
-                }
-            } catch (Throwable t) {
-                lastError = t.getClass().getSimpleName() + (t.getMessage() == null ? "" : ": " + t.getMessage());
-            } finally {
-                try { im.close(); } catch (Throwable ignored) { }
-            }
-        }
         synchronized (lock) {
             if (lastBitmap != null && !lastBitmap.isRecycled()) {
                 try {
@@ -366,101 +179,138 @@ public class ScreenGrab {
         return null;
     }
 
-    /** Wait up to ms for a frame. */
+    /** Takes a fresh screenshot, waiting up to ms (including any rate-limit cooldown and retries). */
     public Bitmap grabWait(long ms) {
-        return grabWait(ms, null);
+        return grabFresh(ms, null);
     }
 
-    /** Wait up to ms for a frame, optionally nudging SurfaceFlinger so static screens emit a frame. */
-    public Bitmap grabWait(long ms, Runnable nudge) {
-        long t0 = System.currentTimeMillis();
-        long lastNudge = 0;
-        while (!dead && System.currentTimeMillis() - t0 < ms) {
-            Bitmap b = grab();
-            if (b != null) return b;
-            long now = System.currentTimeMillis();
-            if (nudge != null && now - lastNudge >= 100) {
-                lastNudge = now;
-                try { nudge.run(); } catch (Throwable ignored) { }
-            }
-            synchronized (lock) {
-                try { lock.wait(45); } catch (InterruptedException ignored) { }
-            }
-        }
-        return grab();
+    public Bitmap grabWait(long ms, Runnable unusedNudge) {
+        return grabFresh(ms, null);
     }
 
     /**
-     * Waits for a NEW frame arriving after this call starts (e.g. after hiding the panel/marks),
-     * falling back to the cached lastBitmap if the screen is completely static.
+     * Takes a genuinely fresh screenshot using AccessibilityService.takeScreenshot().
+     * Serializes requests, honors the adaptive OS rate-limit interval, and retries briefly on
+     * ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT. Returns a software ARGB_8888 Bitmap owned by
+     * the caller, or null on failure/timeout.
      */
-    public Bitmap grabFresh(long ms, Runnable nudge) {
+    public Bitmap grabFresh(long ms, Runnable unusedNudge) {
         if (dead) return null;
-        // Consume any pre-existing pending Image into lastBitmap first so we can detect a genuinely
-        // new frame arriving after this call starts, while keeping lastBitmap as a static-screen fallback.
-        Bitmap initial = grab();
-        if (initial != null) initial.recycle();
+        long deadline = System.currentTimeMillis() + Math.max(400L, ms);
 
-        long startSeq;
-        boolean hadCached;
-        synchronized (lock) {
-            startSeq = frameSeq;
-            hadCached = (lastBitmap != null && !lastBitmap.isRecycled());
-        }
-        if (nudge != null) {
-            try { nudge.run(); } catch (Throwable ignored) { }
-        }
-        // If we already have a cached frame, wait at most 420ms for SurfaceFlinger to send a newer
-        // frame; if the screen is static, return the cached frame immediately instead of blocking.
-        long waitLimit = hadCached ? Math.min(ms, 420L) : ms;
-        long t0 = System.currentTimeMillis();
-        long lastNudge = t0;
-        while (!dead && System.currentTimeMillis() - t0 < waitLimit) {
-            boolean hasNew;
-            synchronized (lock) {
-                hasNew = (pending != null || frameSeq > startSeq);
-                if (!hasNew) {
-                    try { lock.wait(40); } catch (InterruptedException ignored) { }
-                    hasNew = (pending != null || frameSeq > startSeq);
+        synchronized (captureLock) {
+            while (!dead) {
+                ScreenCaptureService svc = ScreenCaptureService.instance();
+                if (svc == null) {
+                    lastError = "Accessibility screen reading service is not connected";
+                    return null;
                 }
-            }
-            if (hasNew) {
-                Bitmap b = grab();
-                if (b != null) return b;
-            }
-            long now = System.currentTimeMillis();
-            if (nudge != null && now - lastNudge >= 100) {
-                lastNudge = now;
-                try { nudge.run(); } catch (Throwable ignored) { }
+
+                long now = System.currentTimeMillis();
+                long waitCooldown = (lastAttemptAt + minIntervalMs) - now;
+                if (waitCooldown > 0) {
+                    if (now + waitCooldown >= deadline) {
+                        lastError = "screenshot cooldown exceeded timeout";
+                        return null;
+                    }
+                    try {
+                        Thread.sleep(Math.min(waitCooldown, 500L));
+                    } catch (InterruptedException ignored) {
+                        return null;
+                    }
+                    continue;
+                }
+
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) return null;
+
+                final CaptureResult outcome = new CaptureResult();
+                lastAttemptAt = System.currentTimeMillis();
+
+                try {
+                    svc.captureScreen(captureExec, new ScreenshotCallback(outcome, realSize()));
+                } catch (Throwable t) {
+                    lastError = t.getClass().getSimpleName()
+                            + (t.getMessage() == null ? "" : ": " + t.getMessage());
+                    return null;
+                }
+
+                try {
+                    long awaitMs = Math.max(400L, Math.min(remaining, 3000L));
+                    if (!outcome.latch.await(awaitMs, TimeUnit.MILLISECONDS)) {
+                        lastError = "screenshot timed out";
+                        return null;
+                    }
+                } catch (InterruptedException ignored) {
+                    return null;
+                }
+
+                if (dead) {
+                    if (outcome.bitmap != null) {
+                        try { outcome.bitmap.recycle(); } catch (Throwable ignored) { }
+                    }
+                    return null;
+                }
+
+                if (outcome.bitmap != null) {
+                    Bitmap fresh = outcome.bitmap;
+                    frames++;
+                    checkBlank(fresh);
+                    Bitmap callerCopy = null;
+                    synchronized (lock) {
+                        if (dead) {
+                            try { fresh.recycle(); } catch (Throwable ignored) { }
+                            return null;
+                        }
+                        if (lastBitmap != null && lastBitmap != fresh) {
+                            try { lastBitmap.recycle(); } catch (Throwable ignored) { }
+                        }
+                        lastBitmap = fresh;
+                        lastFrameAt = System.currentTimeMillis();
+                        frameSeq++;
+                        lastError = "";
+                        try {
+                            callerCopy = lastBitmap.copy(Bitmap.Config.ARGB_8888, false);
+                        } catch (Throwable t) {
+                            lastError = t.getClass().getSimpleName()
+                                    + (t.getMessage() == null ? "" : ": " + t.getMessage());
+                        }
+                    }
+                    return callerCopy;
+                }
+
+                lastError = outcome.error == null ? "screenshot failed" : outcome.error;
+                if (outcome.errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                    // Adaptively raise minimum interval so subsequent polls stop hitting OEM rate limits.
+                    minIntervalMs = Math.min(1500L, minIntervalMs + 150L);
+                    if (System.currentTimeMillis() + 260L < deadline) {
+                        try { Thread.sleep(260L); } catch (InterruptedException ignored) { return null; }
+                        continue;
+                    }
+                } else if (outcome.errorCode == ERROR_SECURE_WINDOW) {
+                    lastBlackAt = System.currentTimeMillis();
+                }
+                return null;
             }
         }
-        return grabWait(hadCached ? 60L : 250L, nudge);
+        return null;
     }
 
-    /** Grab a stable frame (waits for any piece movement animation to settle, never fails on a static screen). */
+    /** Grab a stable fresh frame (confirms settling on API 33+ where fast repeat captures are allowed). */
     public Bitmap grabStable() {
         return grabStable(null);
     }
 
-    public Bitmap grabStable(Runnable nudge) {
-        Bitmap prev = grabFresh(900, nudge);
+    public Bitmap grabStable(Runnable unusedNudge) {
+        long timeout = Math.max(2200L, minIntervalMs + 900L);
+        Bitmap prev = grabFresh(timeout, null);
         if (prev == null) return null;
+        // On Android 11–12 (~1050ms OS rate limit), avoid adding a full extra second of latency per manual tap.
+        if (minIntervalMs > 700L) return prev;
+
         int[] prevSmall = thumb(prev, 24);
-        for (int i = 0; i < 4; i++) {
-            long seqBefore;
-            synchronized (lock) {
-                seqBefore = frameSeq;
-            }
-            try { Thread.sleep(85); } catch (InterruptedException ignored) { }
-            boolean arrived;
-            synchronized (lock) {
-                arrived = (pending != null || frameSeq > seqBefore);
-            }
-            if (!arrived) {
-                // No new frame arrived in 85ms -> screen is static!
-                return prev;
-            }
-            Bitmap next = grab();
+        for (int i = 0; i < 2; i++) {
+            Bitmap next = grabFresh(minIntervalMs + 700L, null);
             if (next == null) return prev;
             int[] small = thumb(next, 24);
             if (sameThumb(prevSmall, small)) {
@@ -477,12 +327,13 @@ public class ScreenGrab {
     private static int[] thumb(Bitmap b, int n) {
         int[] out = new int[n * n];
         float sx = b.getWidth() / (float) n, sy = b.getHeight() / (float) n;
-        for (int y = 0; y < n; y++)
+        for (int y = 0; y < n; y++) {
             for (int x = 0; x < n; x++) {
                 int px = Math.min(b.getWidth() - 1, (int) ((x + 0.5f) * sx));
                 int py = Math.min(b.getHeight() - 1, (int) ((y + 0.5f) * sy));
                 out[y * n + x] = b.getPixel(px, py);
             }
+        }
         return out;
     }
 
@@ -498,11 +349,8 @@ public class ScreenGrab {
         return diff <= 1;
     }
 
-    public int frameCount() { return frames; }
-
     public void release() {
         dead = true;
-        releaseDisplay();
         synchronized (lock) {
             if (lastBitmap != null) {
                 try { lastBitmap.recycle(); } catch (Throwable ignored) { }
@@ -510,9 +358,85 @@ public class ScreenGrab {
             }
             lock.notifyAll();
         }
-        try { if (grabHandler != null) grabHandler.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
-        try { if (grabThread != null) grabThread.quitSafely(); } catch (Throwable ignored) { }
-        grabHandler = null;
-        grabThread = null;
+        try { captureExec.shutdownNow(); } catch (Throwable ignored) { }
+    }
+
+    private static final class CaptureResult {
+        final CountDownLatch latch = new CountDownLatch(1);
+        Bitmap bitmap;
+        int errorCode;
+        String error;
+    }
+
+    private static final class ScreenshotCallback implements AccessibilityService.TakeScreenshotCallback {
+        private final CaptureResult outcome;
+        private final Point displaySize;
+
+        ScreenshotCallback(CaptureResult outcome, Point displaySize) {
+            this.outcome = outcome;
+            this.displaySize = displaySize;
+        }
+
+        @Override
+        public void onSuccess(AccessibilityService.ScreenshotResult result) {
+            Bitmap decoded = null;
+            try {
+                HardwareBuffer hb = result.getHardwareBuffer();
+                ColorSpace cs = result.getColorSpace();
+                if (hb == null) {
+                    outcome.error = "empty screenshot buffer";
+                    return;
+                }
+                Bitmap hw = null;
+                try {
+                    hw = Bitmap.wrapHardwareBuffer(hb, cs);
+                    if (hw == null) {
+                        outcome.error = "failed to wrap screenshot buffer";
+                        return;
+                    }
+                    decoded = hw.copy(Bitmap.Config.ARGB_8888, false);
+                } finally {
+                    if (hw != null) {
+                        try { hw.recycle(); } catch (Throwable ignored) { }
+                    }
+                    try { hb.close(); } catch (Throwable ignored) { }
+                }
+                if (decoded == null) {
+                    outcome.error = "failed to copy screenshot pixels";
+                    return;
+                }
+                if (displaySize != null
+                        && decoded.getWidth() == displaySize.y
+                        && decoded.getHeight() == displaySize.x
+                        && displaySize.x != displaySize.y) {
+                    Matrix m = new Matrix();
+                    m.postRotate(90);
+                    try {
+                        Bitmap rotated = Bitmap.createBitmap(decoded, 0, 0,
+                                decoded.getWidth(), decoded.getHeight(), m, true);
+                        if (rotated != decoded) {
+                            decoded.recycle();
+                            decoded = rotated;
+                        }
+                    } catch (Throwable ignored) { }
+                }
+                outcome.bitmap = decoded;
+            } catch (Throwable t) {
+                if (decoded != null) {
+                    try { decoded.recycle(); } catch (Throwable ignored) { }
+                }
+                outcome.error = t.getClass().getSimpleName()
+                        + (t.getMessage() == null ? "" : ": " + t.getMessage());
+            } finally {
+                outcome.latch.countDown();
+            }
+        }
+
+        @Override
+        public void onFailure(int errorCode) {
+            outcome.errorCode = errorCode;
+            outcome.error = describeError(errorCode);
+            outcome.latch.countDown();
+        }
     }
 }

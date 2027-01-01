@@ -19,7 +19,7 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 echo "== resources =="
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$AJAR" --manifest "$APP/AndroidManifest.xml" \
-  --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 28 \
+  --java "$OUT/gen" --min-sdk-version 30 --target-sdk-version 30 \
   --version-code "$VER_CODE" --version-name "$VER_NAME" --auto-add-overlay "$OUT/res.zip"
 
 echo "== java =="
@@ -28,5 +28,5 @@ find "$APP/java" "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
 
 echo "== dex =="
 find "$OUT/classes" -name '*.class' > "$OUT/classlist.txt"
-"$BT/d8" --release --lib "$AJAR" --min-api 26 --output "$OUT/dex" @"$OUT/classlist.txt"
+"$BT/d8" --release --lib "$AJAR" --min-api 30 --output "$OUT/dex" @"$OUT/classlist.txt"
 echo "OK -> $OUT/base.apk + $OUT/dex/classes.dex"

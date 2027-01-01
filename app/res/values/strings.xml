@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Takes offline screenshots of the chess board when the hint panel is running, allowing the app to run alongside screen recorders such as XRecorder on Android 11–15 without stopping either app. No screen content is uploaded or stored, and no UI events or text are read.</string>
+</resources>

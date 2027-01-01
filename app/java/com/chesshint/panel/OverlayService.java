@@ -8,13 +8,10 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
-import android.media.projection.MediaProjection;
-import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -36,19 +33,18 @@ import java.util.Locale;
 /**
  * Everything happens here: floating windows, screen reading, game tracking and the engine.
  *
- * Key lifecycle & capture guarantees (v1.7):
- *  - markStarting() prevents MainActivity.onResume() (which runs 1ms after onActivityResult())
- *    from thinking the service is stopped and calling stopService() before startForeground() runs.
- *  - Every path through onStartCommand() satisfies startForeground() so Android 8-15 never throws
+ * Screen capture uses {@link ScreenCaptureService} (AccessibilityService.takeScreenshot(), Android 11+)
+ * so the hint panel runs alongside screen recorders (such as XRecorder) on Android 15 without conflict.
+ *
+ * Key lifecycle guarantees:
+ *  - markStarting() prevents MainActivity.onResume() from thinking the service is stopped while
+ *    startForeground() is completing.
+ *  - Every path through onStartCommand() satisfies startForeground() so Android never throws
  *    ForegroundServiceDidNotStartInTimeException.
- *  - ScreenGrab keeps only a lightweight Image reference in its 60fps listener and decodes on
- *    demand inside grab(), avoiding heap exhaustion right after granting screen capture.
  */
 public class OverlayService extends Service implements
         BubbleView.Listener, PanelView.Listener, CalibrationView.Listener, BoardEditorView.Listener {
 
-    public static final String EXTRA_CODE = "code";
-    public static final String EXTRA_DATA = "data";
     public static final String ACTION_STOP = "chesshint.stop";
     private static final String CHANNEL = "chesshint";
     private static final int NOTIF_ID = 42;
@@ -56,19 +52,13 @@ public class OverlayService extends Service implements
     private static volatile OverlayService INSTANCE;
 
     private static volatile long startingAt = 0;
-    private static volatile int pendingCode = 0;
-    private static volatile Intent pendingData = null;
 
-    public static void markStarting(int code, Intent data) {
+    public static void markStarting() {
         startingAt = System.currentTimeMillis();
-        pendingCode = code;
-        pendingData = data;
     }
 
     public static void clearStarting() {
         startingAt = 0;
-        pendingCode = 0;
-        pendingData = null;
     }
 
     public static boolean isStarting() {
@@ -142,8 +132,6 @@ public class OverlayService extends Service implements
     private HandlerThread workerThread;
     private Handler worker;
 
-    private MediaProjection projection;
-    private MediaProjection.Callback projCallback;
     private ScreenGrab grab;
     private UciEngine engine;
     private Track track;
@@ -161,9 +149,6 @@ public class OverlayService extends Service implements
 
     private volatile boolean busy;
     private volatile boolean startingCapture;
-    private int lastCode;
-    private Intent lastData;
-    private int autoRecoveryCount;
     private String lastProblem = "";
     private boolean windowAdded;
     private int[] lastAutoPattern;
@@ -239,36 +224,17 @@ public class OverlayService extends Service implements
             }
 
             goForeground("Starting screen reading…");
-
-            int code = pendingCode;
-            Intent data = pendingData;
-            if (intent != null && intent.hasExtra(EXTRA_DATA)) {
-                code = intent.getIntExtra(EXTRA_CODE, code);
-                try {
-                    Intent d = intent.getParcelableExtra(EXTRA_DATA);
-                    if (d != null) data = d;
-                } catch (Throwable ignored) { }
-            }
             clearStarting();
+            ensureWindows();
 
-            if (data != null) {
-                lastCode = code;
-                lastData = new Intent(data);
-                autoRecoveryCount = 0;
+            if (grab == null && !startingCapture) {
                 startingCapture = true;
-                CrashGuard.step(this, "onStartCommand scheduling startProjection");
-                ensureWindows();
-                final int c = code;
-                final Intent d = lastData;
+                CrashGuard.step(this, "onStartCommand scheduling startScreenCapture");
                 main.postDelayed(() -> {
                     if (!destroyed && INSTANCE == OverlayService.this) {
-                        startProjection(c, d);
+                        startScreenCapture();
                     }
-                }, 150);
-            } else if (projection == null && !startingCapture) {
-                CrashGuard.step(this, "onStartCommand no data & no projection -> shutdown");
-                shutdown(null);
-                return START_NOT_STICKY;
+                }, 120);
             } else {
                 main.postDelayed(this::ensureWindows, 80);
             }
@@ -309,16 +275,6 @@ public class OverlayService extends Service implements
             if (grab != null) {
                 grab.release();
                 grab = null;
-            }
-        } catch (Throwable ignored) { }
-        try {
-            if (projection != null) {
-                if (projCallback != null) {
-                    try { projection.unregisterCallback(projCallback); } catch (Throwable ignored) { }
-                    projCallback = null;
-                }
-                projection.stop();
-                projection = null;
             }
         } catch (Throwable ignored) { }
     }
@@ -362,77 +318,26 @@ public class OverlayService extends Service implements
         } catch (Throwable ignored) { }
     }
 
-    private void startProjection(int code, Intent data) {
-        if (data == null) {
-            startingCapture = false;
-            goForeground("Waiting for screen reading…");
-            captureProblem("Screen reading data was empty — please try again");
-            return;
-        }
-
-        // Cleanly release any previous projection/grab (unregistering callback first so it doesn't fire onStop!)
+    private void startScreenCapture() {
         releaseCaptureOnly();
         lastProblem = "";
         CrashGuard.clearLastProblem();
+        goForeground("Starting screen reading…");
 
-        // Keep foreground service with MEDIA_PROJECTION type active
-        boolean foregroundDone = goForeground("Starting screen reading…");
-
-        String firstError = "";
-        try {
-            MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-            projection = mpm.getMediaProjection(code, data);
-            CrashGuard.step(this, "getMediaProjection=" + (projection != null));
-        } catch (Throwable t) {
-            firstError = describe(t);
-            projection = null;
-            CrashGuard.record(this, "getMediaProjection", t);
-        }
-
-        if (projection == null) {
+        if (Build.VERSION.SDK_INT < 30) {
             startingCapture = false;
-            if (!foregroundDone) goForeground("Screen reading problem");
-            captureProblem("Screen reading refused: "
-                    + (firstError.isEmpty() ? "permission was not granted" : firstError));
+            captureProblem("Android 11 (API 30) or higher is required for Accessibility screen reading");
+            return;
+        }
+        if (!ScreenCaptureService.isConnected()) {
+            startingCapture = false;
+            captureProblem("Enable \"Chess Hint Panel Screen Reader\" in Accessibility settings");
             return;
         }
 
-        final MediaProjection p = projection;
-        projCallback = new MediaProjection.Callback() {
-            @Override
-            public void onStop() {
-                if (destroyed || INSTANCE != OverlayService.this || projection != p) return;
-                CrashGuard.step(OverlayService.this, "projCallback.onStop fired (recovery=" + autoRecoveryCount + ")");
-                postSafe(() -> {
-                    if (destroyed || INSTANCE != OverlayService.this || projection != p) return;
-                    releaseCaptureOnly();
-                    // On Android < 14 (including Android 10 / ColorOS / Realme UI), if the system
-                    // stops the first projection grant during the FGS transition, automatically
-                    // re-acquire using the saved consent Intent without interrupting the user.
-                    if (Build.VERSION.SDK_INT < 34 && lastData != null && autoRecoveryCount < 3) {
-                        autoRecoveryCount++;
-                        startingCapture = true;
-                        CrashGuard.step(OverlayService.this, "auto-recovering MediaProjection #" + autoRecoveryCount);
-                        main.postDelayed(() -> {
-                            if (!destroyed && INSTANCE == OverlayService.this) {
-                                startProjection(lastCode, new Intent(lastData));
-                            }
-                        }, 300);
-                        return;
-                    }
-                    startingCapture = false;
-                    captureProblem("Screen reading was stopped by the system — press RETRY");
-                });
-            }
-        };
-        try {
-            p.registerCallback(projCallback, main);
-        } catch (Throwable ignored) { }
-
         ensureWindows();
 
-        // Initialize VirtualDisplay immediately on the main thread right after getMediaProjection
-        ScreenGrab g = new ScreenGrab(this, p, worker);
+        ScreenGrab g = new ScreenGrab(this);
         if (!g.init()) {
             startingCapture = false;
             final String err = g.lastError();
@@ -443,16 +348,12 @@ public class OverlayService extends Service implements
         grab = g;
         startingCapture = false;
 
-        final Runnable nudge = () -> main.post(() -> {
-            if (!destroyed && overlay != null) overlay.nudgeFrame();
-        });
-
         worker.post(() -> {
-            if (destroyed || projection != p || grab != g) return;
+            if (destroyed || grab != g) return;
             try {
-                Bitmap first = g.grabWait(4500, nudge);
+                Bitmap first = g.grabWait(4500);
                 if (first == null) {
-                    if (destroyed || projection != p || grab != g) return;
+                    if (destroyed || grab != g) return;
                     final String err = g.lastError();
                     postSafe(() -> {
                         ensureWindows();
@@ -499,25 +400,10 @@ public class OverlayService extends Service implements
 
     private boolean goForeground(String text) {
         try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIF_ID, buildNotification(text),
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-            } else {
-                startForeground(NOTIF_ID, buildNotification(text));
-            }
-            return true;
-        } catch (Throwable t) {
-            CrashGuard.record(this, "startForeground(mediaProjection)", t);
-            return goForegroundPlain(text);
-        }
-    }
-
-    private boolean goForegroundPlain(String text) {
-        try {
             startForeground(NOTIF_ID, buildNotification(text));
             return true;
         } catch (Throwable t) {
-            CrashGuard.record(this, "startForeground(plain)", t);
+            CrashGuard.record(this, "startForeground", t);
             return false;
         }
     }
@@ -710,7 +596,8 @@ public class OverlayService extends Service implements
     private static String diagnosticsText(OverlayService s) {
         StringBuilder sb = new StringBuilder();
         ScreenGrab g = s.grab;
-        sb.append("screen reading: ").append(g == null ? "not running" : ("active, " + g.frameCount() + " frames"))
+        sb.append("screen reading: ").append(g == null ? "not running" : ("active (accessibility), " + g.frameCount() + " frames"))
+                .append(g != null ? ("  [interval " + g.minIntervalMs() + " ms]") : "")
                 .append(g != null && !g.lastError().isEmpty() ? "  (" + g.lastError() + ")" : "").append('\n');
         if (g != null) {
             long age = g.msSinceLastFrame();
@@ -1009,15 +896,13 @@ public class OverlayService extends Service implements
         hidePanel();
         if (overlay != null) overlay.setCaptureClean(true);
         if (calibHost != null) calibHost.setVisibility(View.INVISIBLE);
-        final Runnable nudge = () -> main.post(() -> {
-            if (!destroyed && overlay != null) overlay.nudgeFrame();
-        });
         worker.post(() -> {
             Bitmap b = null;
             Rect r = null;
             try {
                 try { Thread.sleep(110); } catch (InterruptedException ignored) { }
-                b = grab.grabFresh(2200, nudge);
+                long timeout = Math.max(2400L, grab.minIntervalMs() + 900L);
+                b = grab.grabFresh(timeout, null);
                 r = b == null ? null : Vision.detect(b);
             } catch (Throwable t) {
                 CrashGuard.record(this, "board detection", t);
@@ -1330,15 +1215,12 @@ public class OverlayService extends Service implements
     }
 
     private void hintWork(final boolean auto) {
-        final Runnable nudge = () -> main.post(() -> {
-            if (!destroyed && overlay != null) overlay.nudgeFrame();
-        });
-
-        try { Thread.sleep(95); } catch (InterruptedException ignored) { }
+        try { Thread.sleep(105); } catch (InterruptedException ignored) { }
 
         Bitmap bmp = null;
         try {
-            bmp = auto ? grab.grabFresh(1500, nudge) : grab.grabStable(nudge);
+            long freshTimeout = Math.max(2200L, grab.minIntervalMs() + 900L);
+            bmp = auto ? grab.grabFresh(freshTimeout, null) : grab.grabStable(null);
         } catch (Throwable ignored) { }
 
         postSafe(() -> {
@@ -1716,7 +1598,8 @@ public class OverlayService extends Service implements
             if (!busy && grab != null && shouldWatch) {
                 checkAuto();
             }
-            main.postDelayed(this, 380);
+            long delay = grab != null ? grab.recommendedPollMs() : 450L;
+            main.postDelayed(this, delay);
         }
     };
 
@@ -1916,13 +1799,11 @@ public class OverlayService extends Service implements
     private void checkAuto() {
         if (destroyed || grab == null || busy) return;
         busy = true;
-        final Runnable nudge = () -> main.post(() -> {
-            if (!destroyed && overlay != null) overlay.nudgeFrame();
-        });
         worker.post(() -> {
             Bitmap bmp = null;
             try {
-                bmp = grab.grabFresh(750, nudge);
+                long pollTimeout = Math.max(900L, grab.minIntervalMs() + 600L);
+                bmp = grab.grabFresh(pollTimeout, null);
                 if (bmp == null) {
                     postSafe(() -> busy = false);
                     return;
@@ -1987,8 +1868,9 @@ public class OverlayService extends Service implements
                             overlay.setCaptureClean(true);
                         }
                     });
-                    try { Thread.sleep(85); } catch (InterruptedException ignored) { }
-                    bmp = grab.grabFresh(1050, nudge);
+                    try { Thread.sleep(95); } catch (InterruptedException ignored) { }
+                    long cleanTimeout = Math.max(1800L, grab.minIntervalMs() + 900L);
+                    bmp = grab.grabFresh(cleanTimeout, null);
                     postSafe(() -> {
                         if (overlay != null) overlay.setCaptureClean(false);
                     });
@@ -2180,18 +2062,16 @@ public class OverlayService extends Service implements
     public static void selfTest() {
         final OverlayService s = INSTANCE;
         if (s == null || s.destroyed) { lastTest = "panel is not running - press START PANEL first"; return; }
-        if (s.grab == null) { lastTest = "screen reading was never started - press START PANEL"; return; }
+        if (s.grab == null) { lastTest = "screen reading was never started - enable Accessibility and press START PANEL"; return; }
         lastTest = "testing... (one picture)";
-        final Runnable nudge = () -> s.main.post(() -> {
-            if (!s.destroyed && s.overlay != null) s.overlay.nudgeFrame();
-        });
         s.worker.post(() -> {
             String r;
             try {
                 long t0 = System.currentTimeMillis();
-                Bitmap b = s.grab.grabFresh(3500, nudge);
+                long timeout = Math.max(3500L, s.grab.minIntervalMs() + 1200L);
+                Bitmap b = s.grab.grabFresh(timeout, null);
                 if (b == null) {
-                    r = "FAILED: no picture after 3.5 s"
+                    r = "FAILED: no picture after " + (timeout / 1000.0) + " s"
                             + (s.grab.lastError().isEmpty() ? "" : " (" + s.grab.lastError() + ")");
                 } else {
                     r = "OK: " + b.getWidth() + "x" + b.getHeight() + " picture in "
@@ -2213,9 +2093,7 @@ public class OverlayService extends Service implements
     }
 
     /**
-     * Sweeps away stray windows when the app opens, but NEVER calls stopService() during
-     * Activity.onResume() (which runs 1ms after onActivityResult() and used to kill the newly
-     * started foreground service with ForegroundServiceDidNotStartInTimeException!).
+     * Sweeps away stray windows when the app opens without stopping a running or starting service.
      */
     public static void cleanStrays(Context ctx) {
         if (isRunning() || isStarting()) {
@@ -2239,7 +2117,7 @@ public class OverlayService extends Service implements
         INSTANCE.postSafe(INSTANCE::applySettingsNow);
     }
 
-    /** Releases only the dead capture session in preparation for a fresh permission token. */
+    /** Restarts screenshot capture using the active AccessibilityService connection. */
     public static void retryCapture() {
         if (INSTANCE == null || INSTANCE.destroyed) return;
         INSTANCE.main.post(() -> {
@@ -2247,6 +2125,32 @@ public class OverlayService extends Service implements
             if (s == null || s.destroyed) return;
             s.releaseCaptureOnly();
             s.lastProblem = "";
+            s.startScreenCapture();
+        });
+    }
+
+    /** Called by ScreenCaptureService when Android binds the accessibility service. */
+    public static void onAccessibilityConnected() {
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.postSafe(() -> {
+            if (s.grab == null && !s.startingCapture) {
+                CrashGuard.step(s, "accessibility reconnected -> starting screen capture");
+                s.lastProblem = "";
+                s.startScreenCapture();
+            }
+        });
+    }
+
+    /** Called by ScreenCaptureService when Android unbinds or destroys the accessibility service. */
+    public static void onAccessibilityDisconnected() {
+        OverlayService s = INSTANCE;
+        if (s == null || s.destroyed) return;
+        s.main.post(() -> {
+            if (s.destroyed || INSTANCE != s) return;
+            s.releaseCaptureOnly();
+            s.startingCapture = false;
+            s.captureProblem("Accessibility screen reading was turned off — re-enable it in Settings");
         });
     }
 

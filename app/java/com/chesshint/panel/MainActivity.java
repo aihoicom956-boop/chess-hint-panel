@@ -1,9 +1,9 @@
 package com.chesshint.panel;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -25,7 +25,6 @@ import android.widget.Toast;
  */
 public class MainActivity extends Activity {
 
-    private static final int REQ_CAPTURE = 1001;
     private static final int REQ_NOTIF = 1002;
 
     private Prefs prefs;
@@ -33,6 +32,7 @@ public class MainActivity extends Activity {
     private LinearLayout problemCard;
     private boolean problemDismissed;
     private LinearLayout overlayRow, captureRow;
+    private TextView captureSub;
     private boolean captureGranted;
 
     @Override
@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
         super.onResume();
         starting = false;
         try { OverlayService.cleanStrays(this); } catch (Throwable ignored) { }
-        captureGranted = OverlayService.isRunning() && OverlayService.hasCapture();
+        captureGranted = ScreenCaptureService.isConnected();
         refresh();
     }
 
@@ -105,12 +105,15 @@ public class MainActivity extends Activity {
         card.addView(actionBtn, Ui.lpTop(this, 0, 14));
 
         card.addView(Ui.divider(this));
-        overlayRow = permRow(card, "Display over other apps", "lets the panel float above your chess app");
+        overlayRow = permRow(card, "Display over other apps", "lets the panel float above your chess app", null);
         overlayRow.setOnClickListener(v -> openOverlaySettings());
-        captureRow = permRow(card, "Screen reading", "lets the panel see the board (offline, nothing is uploaded)");
+        TextView[] capSubRef = new TextView[1];
+        captureRow = permRow(card, "Accessibility screen reading",
+                "offline screenshots — runs alongside screen recorders", capSubRef);
+        captureSub = capSubRef[0];
         captureRow.setOnClickListener(v -> {
-            if (!OverlayService.hasCapture()) retryScreenReading();
-            else toast("Screen reading is active");
+            if (!ScreenCaptureService.isConnected()) showAccessibilityDialog();
+            else toast("Accessibility screen reading is active");
         });
 
         root.addView(card, Ui.lpTop(this, 0, 10));
@@ -211,7 +214,7 @@ public class MainActivity extends Activity {
         dr4.addView(Ui.primaryButton(this, "TEST SCREEN READING", Ui.ACCENT2, 0xFF06121F, v -> {
             OverlayService.selfTest();
             toast("Testing one picture...");
-            new Handler(Looper.getMainLooper()).postDelayed(this::refresh, 1200);
+            new Handler(Looper.getMainLooper()).postDelayed(this::refresh, 1600);
         }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         diag.addView(dr4, Ui.lpTop(this, 0, 8));
         root.addView(diag, Ui.lpTop(this, 0, 12));
@@ -219,10 +222,11 @@ public class MainActivity extends Activity {
         // ---- how to (short)
         LinearLayout how = Ui.card(this);
         how.addView(Ui.sectionTitle(this, "HOW TO USE"));
-        how.addView(Ui.text(this, "1.  Allow both permissions above, then press START PANEL.\n"
-                + "2.  Open your chess game — your pieces must be at the BOTTOM (use ME: WHITE/BLACK in the ♞ panel if not).\n"
-                + "3.  Tap the floating ♞ → SHOW MY MOVE (or keep AUTO: ON). Select any piece on the board to see its legal moves.\n"
-                + "4.  Tap the red ✕ on the ♞ bubble (or ✖ STOP & CLOSE inside the panel) to close it anytime.",
+        how.addView(Ui.text(this, "1.  Allow \"Display over other apps\" and enable \"Chess Hint Panel Screen Reader\" in Accessibility settings.\n"
+                + "2.  Press START PANEL — works alongside screen recorders like XRecorder without conflict.\n"
+                + "3.  Open your chess game — your pieces must be at the BOTTOM (use ME: WHITE/BLACK in the ♞ panel if not).\n"
+                + "4.  Tap the floating ♞ → SHOW MY MOVE (or keep AUTO: ON). Select any piece on the board to see its legal moves.\n"
+                + "5.  Tap the red ✕ on the ♞ bubble (or ✖ STOP & CLOSE inside the panel) to close it anytime.",
                 12.5f, Ui.TEXT_DIM, false), Ui.lpTop(this, 0, 6));
         root.addView(how, Ui.lpTop(this, 0, 12));
 
@@ -241,14 +245,16 @@ public class MainActivity extends Activity {
         return p;
     }
 
-    private LinearLayout permRow(LinearLayout parent, String title, String sub) {
+    private LinearLayout permRow(LinearLayout parent, String title, String sub, TextView[] subOut) {
         LinearLayout r = Ui.row(this);
         r.setPadding(Ui.dp(this, 2), Ui.dp(this, 9), Ui.dp(this, 2), Ui.dp(this, 9));
         TextView mark = Ui.text(this, "\u2716", 15f, Ui.DANGER, true);
         mark.setPadding(0, 0, Ui.dp(this, 10), 0);
         LinearLayout texts = Ui.column(this);
         texts.addView(Ui.text(this, title, 13.5f, Ui.TEXT, false));
-        texts.addView(Ui.text(this, sub, 11f, Ui.TEXT_DIM, false));
+        TextView subView = Ui.text(this, sub, 11f, Ui.TEXT_DIM, false);
+        texts.addView(subView);
+        if (subOut != null && subOut.length > 0) subOut[0] = subView;
         r.addView(mark);
         r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView arrow = Ui.text(this, "\u203A", 20f, Ui.TEXT_DIM, false);
@@ -270,29 +276,101 @@ public class MainActivity extends Activity {
             toast("Panel stopped — floating ♞ removed");
             return;
         }
-        requestScreenCapture();
+        startPanel();
     }
 
     private void retryScreenReading() {
         if (starting || OverlayService.isStarting()) { toast("Already starting..."); return; }
         problemDismissed = false;
-        OverlayService.retryCapture();
-        requestScreenCapture();
-    }
-
-    private void requestScreenCapture() {
         if (!Settings.canDrawOverlays(this)) {
             toast("First allow \"Display over other apps\"");
             openOverlaySettings();
             return;
         }
-        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+        if (!ScreenCaptureService.isConnected()) {
+            showAccessibilityDialog();
+            return;
+        }
+        if (OverlayService.isRunning()) {
+            OverlayService.retryCapture();
+            toast("Retrying screen reading…");
+            Handler h = new Handler(Looper.getMainLooper());
+            h.postDelayed(this::refresh, 600);
+            h.postDelayed(this::refresh, 1600);
+        } else {
+            startPanel();
+        }
+    }
+
+    private void startPanel() {
+        if (!Settings.canDrawOverlays(this)) {
+            toast("First allow \"Display over other apps\"");
+            openOverlaySettings();
+            return;
+        }
+        if (!ScreenCaptureService.isConnected()) {
+            showAccessibilityDialog();
+            return;
+        }
+        problemDismissed = false;
+        CrashGuard.clearLastProblem();
+        CrashGuard.step(this, "startPanel via AccessibilityService");
+        starting = true;
+        OverlayService.markStarting();
+        Intent i = new Intent(this, OverlayService.class);
         try {
-            starting = true;
-            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+            else startService(i);
+            captureGranted = true;
+            toast("Starting panel…");
         } catch (Throwable t) {
-            starting = false;
-            toast("This device refused screen reading: " + t.getMessage());
+            try {
+                startService(i);
+                captureGranted = true;
+                toast("Starting panel…");
+            } catch (Throwable t2) {
+                OverlayService.clearStarting();
+                CrashGuard.record(this, "startForegroundService", t2);
+                toast("Could not start the panel: " + t2.getMessage());
+            }
+        }
+        starting = false;
+        Handler h = new Handler(Looper.getMainLooper());
+        h.postDelayed(this::refresh, 500);
+        h.postDelayed(this::refresh, 1600);
+    }
+
+    private void showAccessibilityDialog() {
+        String msg = "Enable \"Chess Hint Panel Screen Reader\" in Accessibility settings so the app can take "
+                + "offline screenshots of the chess board.\n\n"
+                + "Unlike MediaProjection, this works alongside screen recorders (such as XRecorder) on Android 15 "
+                + "without stopping either app. No UI events or text are read, and nothing leaves your device."
+                + (Build.VERSION.SDK_INT >= 33
+                    ? "\n\nTip (Android 13+): if the switch is grayed out as a restricted setting, tap App info → ⋮ → Allow restricted settings first."
+                    : "");
+        new AlertDialog.Builder(this)
+                .setTitle("Enable Accessibility Screen Reading")
+                .setMessage(msg)
+                .setPositiveButton("Open Accessibility", (d, w) -> openAccessibilitySettings())
+                .setNeutralButton("App info", (d, w) -> openAppInfo())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (Throwable t) {
+            toast("Open Settings → Accessibility → Chess Hint Panel Screen Reader");
+        }
+    }
+
+    private void openAppInfo() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Throwable t) {
+            toast("Open Settings → Apps → Chess Hint Panel");
         }
     }
 
@@ -311,57 +389,27 @@ public class MainActivity extends Activity {
         }
     }
 
-    @Override
-    protected void onActivityResult(int req, int res, Intent data) {
-        super.onActivityResult(req, res, data);
-        if (req != REQ_CAPTURE) return;
-        starting = false;
-        if (res == RESULT_OK && data != null) {
-            problemDismissed = false;
-            CrashGuard.clearLastProblem();
-            CrashGuard.step(this, "onActivityResult RESULT_OK");
-            OverlayService.markStarting(res, data);
-            Intent i = new Intent(this, OverlayService.class);
-            i.putExtra(OverlayService.EXTRA_CODE, res);
-            i.putExtra(OverlayService.EXTRA_DATA, data);
-            try {
-                if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
-                else startService(i);
-                captureGranted = true;
-                toast("Starting panel…");
-            } catch (Throwable t) {
-                try {
-                    startService(i);
-                    captureGranted = true;
-                    toast("Starting panel…");
-                } catch (Throwable t2) {
-                    OverlayService.clearStarting();
-                    CrashGuard.record(this, "startForegroundService", t2);
-                    toast("Could not start the panel: " + t2.getMessage());
-                }
-            }
-            Handler h = new Handler(Looper.getMainLooper());
-            h.postDelayed(this::refresh, 500);
-            h.postDelayed(this::refresh, 1500);
-        } else {
-            OverlayService.clearStarting();
-            toast("Screen reading was cancelled");
-            refresh();
-        }
-    }
-
     private void refresh() {
         boolean overlay = Settings.canDrawOverlays(this);
         boolean isStarting = OverlayService.isStarting();
         boolean running = OverlayService.isRunning();
-        captureGranted = (running && OverlayService.hasCapture()) || isStarting;
+        boolean a11yConnected = ScreenCaptureService.isConnected();
+        boolean a11yEnabled = ScreenCaptureService.isEnabledInSettings(this);
+        captureGranted = a11yConnected;
 
         TextView om = (TextView) overlayRow.getTag();
         om.setText(overlay ? "\u2714" : "\u2716");
         om.setTextColor(overlay ? Ui.ACCENT : Ui.DANGER);
         TextView cm = (TextView) captureRow.getTag();
-        cm.setText(captureGranted ? "\u2714" : "\u2716");
-        cm.setTextColor(captureGranted ? Ui.ACCENT : Ui.DANGER);
+        cm.setText(a11yConnected ? "\u2714" : "\u2716");
+        cm.setTextColor(a11yConnected ? Ui.ACCENT : Ui.DANGER);
+        if (captureSub != null) {
+            captureSub.setText(a11yConnected
+                    ? "active — offline screenshots alongside screen recorders"
+                    : (a11yEnabled
+                        ? "enabled in settings — waiting for service to connect"
+                        : "offline screenshots — runs alongside screen recorders"));
+        }
 
         statusDot.setTextColor((running || isStarting) ? Ui.ACCENT : Ui.DANGER);
         statusText.setText(running ? "Panel is running" : (isStarting ? "Starting panel…" : "Panel is stopped"));
@@ -370,14 +418,16 @@ public class MainActivity extends Activity {
                 ? (OverlayService.hasCapture()
                     ? (frames > 0 ? ("screen reading OK (" + frames + " pictures) — tap the ♞ bubble")
                                   : "waiting for the first picture…")
-                    : "waiting for screen reading…")
+                    : (a11yConnected ? "waiting for screen reading…" : "enable Accessibility screen reading"))
                 : (isStarting ? "starting screen reading…" : "allow both permissions, then press START PANEL"));
         actionBtn.setText((running || isStarting) ? "STOP PANEL" : "START PANEL");
         actionBtn.setBackground(Ui.round((running || isStarting) ? 0xFF2A1620 : Ui.ACCENT, 0, this, 14));
         actionBtn.setTextColor((running || isStarting) ? 0xFFFF7B8A : 0xFF06210F);
 
         if (diagText != null) {
-            String info = OverlayService.diagnostics();
+            String info = "accessibility: "
+                    + (a11yConnected ? "connected" : (a11yEnabled ? "enabled (binding…)" : "not enabled"))
+                    + "\n" + OverlayService.diagnostics();
             diagText.setText(info);
         }
 
@@ -408,6 +458,8 @@ public class MainActivity extends Activity {
             sb.append(android.os.Build.MANUFACTURER).append(' ').append(android.os.Build.MODEL).append("\n\n");
             String p = OverlayService.lastProblem();
             if (p != null && !p.isEmpty()) sb.append("problem: ").append(p).append("\n\n");
+            sb.append("accessibility: ")
+              .append(ScreenCaptureService.isConnected() ? "connected" : "not connected").append("\n");
             sb.append(OverlayService.diagnostics()).append("\n\n");
             String log = CrashGuard.lastCrash(this);
             if (log != null && !log.isEmpty()) sb.append("log:\n").append(log);
